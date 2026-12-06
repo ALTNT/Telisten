@@ -2095,6 +2095,14 @@ final class AppModel: ObservableObject {
         persistPendingDownloadResumeIDs()
     }
 
+    #if os(macOS)
+    func prepareToTerminate() -> TelegramService {
+        foregroundReconnectTask?.cancel()
+        telegram.closeWebProxyCarriersForShutdown()
+        return telegram
+    }
+    #endif
+
     func applicationDidBecomeActive() async {
         await telegram.setImportedMusicForeground(true)
         let backgroundDuration = backgroundedAt.map { Date().timeIntervalSince($0) }

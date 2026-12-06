@@ -150,6 +150,7 @@ actor TelegramService {
     private var replacingSession = false
     private var reconnectingClient = false
     private var closingClientID: Int32?
+    private var isShuttingDown = false
     private enum ConnectionProxy: Equatable {
         case socks5(SOCKS5ProxyConfiguration)
         case web(WebProxyConfiguration)
@@ -2019,8 +2020,40 @@ actor TelegramService {
         _ = keychain.setTDLibAccount(accountID, authorized: false)
     }
 
+    #if os(macOS)
+    @MainActor
+    func closeWebProxyCarriersForShutdown() {
+        webProxyCarriers.closeAll()
+    }
+
+    func shutdown() async {
+        isShuttingDown = true
+        client = nil
+        clientUpdateTask?.cancel()
+        proxyUpdateTask?.cancel()
+
+        for client in manager?.clients.values ?? [] {
+            try? client.close { _ in }
+        }
+        // TDLibKit removes a client only after receiving authorizationStateClosed.
+        while manager?.clients.isEmpty == false {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        // The receive loop holds the manager during td_receive (up to ten seconds).
+        // Wait for that reference to be released before allowing native teardown.
+        weak var receivingManager = manager
+        manager = nil
+        while receivingManager != nil {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        PlaybackDiagnostics.log("telegram_shutdown_complete")
+    }
+    #endif
+
     private func requireClient() async throws -> TDLibClient {
-        guard !replacingSession, !reconnectingClient, closingClientID == nil else { throw ServiceError.noConnection }
+        guard !isShuttingDown, !replacingSession, !reconnectingClient, closingClientID == nil else {
+            throw ServiceError.noConnection
+        }
         if let client { return client }
         guard let credentials else { throw ServiceError.notConfigured }
         let directory = storageURL(for: accountID)
@@ -2049,12 +2082,16 @@ actor TelegramService {
             throw ServiceError.sessionPersistenceFailed
         }
         let initializationAccountID = accountID
-        let manager = self.manager ?? TDLibClientManager()
-        self.manager = manager
         // TDLib delivers updates serially. Preserve that order across the actor
         // hop so carrier data cannot overtake its open or close event.
         let (updates, continuation) = AsyncStream<Data>.makeStream()
-        let created = manager.createClient(updateHandler: { data, _ in continuation.yield(data) })
+        let created: TDLibClient
+        do {
+            // Initialization awaits TDLib below, so keep the manager reference scoped here.
+            let manager = self.manager ?? TDLibClientManager()
+            self.manager = manager
+            created = manager.createClient(updateHandler: { data, _ in continuation.yield(data) })
+        }
         let sourceID = created.id
         clientUpdateTask?.cancel()
         clientUpdateTask = Task { [weak self] in

@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 enum AppAppearance: String {
     static let storageKey = "app.appearance"
@@ -23,6 +26,7 @@ struct TelistenApp: App {
     @StateObject private var model = AppModel()
     @State private var startupTask: Task<Void, Never>?
     #if os(macOS)
+    @NSApplicationDelegateAdaptor(TelistenAppDelegate.self) private var appDelegate
     @AppStorage("floatingLyrics.locked") private var lyricsLocked = false
     #endif
 
@@ -95,6 +99,9 @@ struct TelistenApp: App {
 
     @MainActor
     private func startIfNeeded() async {
+        #if os(macOS)
+        appDelegate.model = model
+        #endif
         if startupTask == nil {
             startupTask = Task { await model.start() }
         }
@@ -104,3 +111,28 @@ struct TelistenApp: App {
         }
     }
 }
+
+#if os(macOS)
+@MainActor
+private final class TelistenAppDelegate: NSObject, NSApplicationDelegate {
+    weak var model: AppModel?
+    private var isTerminating = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isTerminating { return .terminateLater }
+        guard let model else { return .terminateNow }
+        isTerminating = true
+        let telegram = model.prepareToTerminate()
+        Task.detached {
+            await telegram.shutdown()
+            // AppKit waits in modal-panel mode, which need not run MainActor tasks.
+            RunLoop.main.perform(inModes: [.default, .modalPanel]) {
+                MainActor.assumeIsolated {
+                    sender.reply(toApplicationShouldTerminate: true)
+                }
+            }
+        }
+        return .terminateLater
+    }
+}
+#endif

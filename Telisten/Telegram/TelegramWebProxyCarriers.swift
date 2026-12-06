@@ -45,6 +45,16 @@ final class TelegramWebProxyCarriers {
             carriers.removeValue(forKey: key)?.close()
         }
     }
+
+    #if os(macOS)
+    func closeAll() {
+        let activeCarriers = carriers.values
+        carriers.removeAll()
+        for carrier in activeCarriers {
+            carrier.close()
+        }
+    }
+    #endif
 }
 
 @MainActor
