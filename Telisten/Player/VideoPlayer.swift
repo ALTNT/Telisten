@@ -107,6 +107,10 @@ final class VideoPlaybackModel: ObservableObject {
                 timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 600), queue: .main) { [weak self] _ in
                     Task { @MainActor [weak self] in self?.saveProgress() }
                 }
+            } catch TelegramService.ServiceError.videoBufferClearInProgress {
+                guard generation == requestID else { return }
+                errorMessage = localizedUI(TelegramService.ServiceError.videoBufferClearInProgress.localizedDescription)
+                isLoading = false
             } catch is CancellationError { }
             catch {
                 guard generation == requestID else { return }

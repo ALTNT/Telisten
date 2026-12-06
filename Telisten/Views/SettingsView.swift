@@ -1,6 +1,17 @@
 import SwiftUI
 
 struct SettingsView: View {
+    private struct VideoBufferLoadRequest: Equatable {
+        var accountID: String
+        var revision: Int
+    }
+
+    private enum VideoBufferStatus {
+        case loading
+        case loaded(VideoBufferInventory)
+        case failed(String)
+    }
+
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system
     @AppStorage(AppLanguage.storageKey) private var language = AppLanguage.system
     @AppStorage("video.enabled") private var videoEnabled = false
@@ -17,6 +28,9 @@ struct SettingsView: View {
     @State private var isRefreshingCache = true
     @State private var isConfirmingClearCache = false
     @State private var isClearingVideoBuffers = false
+    @State private var lastVideoBufferClearAccountID: String?
+    @State private var videoBufferStatus = VideoBufferStatus.loading
+    @State private var videoBufferRevision = 0
     #if os(iOS)
     @State private var isExportingLogs = false
     @State private var isSharingLogs = false
@@ -167,23 +181,108 @@ struct SettingsView: View {
     }
 
     private var videoSettings: some View {
-        settingsPage("Videos") {
+        let request = VideoBufferLoadRequest(accountID: model.activeAccountID ?? "legacy", revision: videoBufferRevision)
+        return settingsPage("Videos") {
             Section {
                 Toggle("Enable video playback", isOn: $videoEnabled)
                 if videoEnabled {
                     Toggle("Prefer 1080P from comments", isOn: $prefer1080p)
                     Text("Choose a Telegram folder in Videos. Matching 1080P replies are preferred; otherwise the original video is used.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("Videos buffer on demand in Telegram storage and do not use the music offline cache.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("Clear video buffers") {
-                        isClearingVideoBuffers = true
-                        Task {
-                            await model.clearVideoBuffers()
-                            isClearingVideoBuffers = false
+                }
+            }
+            Section {
+                switch videoBufferStatus {
+                case .loading:
+                    ProgressView("Loading video buffers…")
+                case let .loaded(inventory):
+                    LabeledContent("Telegram video storage") {
+                        Text(inventory.nativeVideoBytes, format: .byteCount(style: .file))
+                    }
+                    if inventory.documentBytes > 0 {
+                        LabeledContent("Tracked video documents") {
+                            Text(inventory.documentBytes, format: .byteCount(style: .file))
+                        }
+                        Text("These amounts may overlap.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if inventory.nativeVideoBytes == 0, inventory.documentBytes == 0 {
+                        Text("No identified video buffers.").foregroundStyle(.secondary)
+                    }
+                    ForEach(inventory.items) { item in
+                        cachedVideoBufferRow(item)
+                    }
+                    if inventory.unlistedBytes > 0 {
+                        LabeledContent("Unlisted video buffers") {
+                            Text(inventory.unlistedBytes, format: .byteCount(style: .file))
                         }
                     }
-                    .disabled(isClearingVideoBuffers)
+                case let .failed(error):
+                    Label {
+                        Text(verbatim: error)
+                    } icon: {
+                        Image(systemName: "exclamationmark.circle")
+                    }
+                    .foregroundStyle(.red)
+                    Button("Retry") { videoBufferRevision += 1 }
+                }
+                Button("Clear video buffers") {
+                    isClearingVideoBuffers = true
+                    Task {
+                        defer { isClearingVideoBuffers = false }
+                        guard request.accountID == (model.activeAccountID ?? "legacy") else { return }
+                        await model.clearVideoBuffers()
+                        guard request.accountID == (model.activeAccountID ?? "legacy") else { return }
+                        lastVideoBufferClearAccountID = request.accountID
+                        videoBufferRevision += 1
+                    }
+                }
+                .disabled(isClearingVideoBuffers)
+                if isClearingVideoBuffers {
+                    ProgressView("Clearing video buffers…")
+                } else if lastVideoBufferClearAccountID == request.accountID {
+                    if let error = model.videoBufferClearError {
+                        Label {
+                            Text(verbatim: error)
+                        } icon: {
+                            Image(systemName: "exclamationmark.circle")
+                        }
+                        .foregroundStyle(.red)
+                    } else {
+                        Label("Identified video buffers cleared", systemImage: "checkmark.circle")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("Video buffers")
+            } footer: {
+                Text("This covers Telegram videos and video documents tracked by Telisten. Older video documents may remain.")
+            }
+        }
+        .task(id: request) {
+            videoBufferStatus = .loading
+            do {
+                let inventory = try await model.cachedVideoBuffers(expectedAccountID: request.accountID)
+                try Task.checkCancellation()
+                videoBufferStatus = .loaded(inventory)
+            } catch {
+                if !Task.isCancelled {
+                    videoBufferStatus = .failed(model.videoBufferErrorText(error, fallback: "Could not load video buffers."))
+                }
+            }
+        }
+    }
+
+    private func cachedVideoBufferRow(_ item: CachedVideoBuffer) -> some View {
+        HStack(spacing: 8) {
+            Text(verbatim: item.title).lineLimit(2)
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(item.byteCount, format: .byteCount(style: .file)).monospacedDigit()
+                if let isPartial = item.isPartial {
+                    Text(isPartial ? LocalizedStringKey("Partial") : LocalizedStringKey("Fully buffered"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
         }

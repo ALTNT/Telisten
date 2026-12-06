@@ -47,6 +47,7 @@ final class AppModel: ObservableObject {
     @Published var hasMoreTracks = false
     @Published var loadMoreError: String?
     @Published var errorMessage: String?
+    @Published private(set) var videoBufferClearError: String?
     @Published var playlists: [MusicChat] = []
     @Published private(set) var playlistFolderName = PlaylistFolderConfiguration.defaultName
     @Published var playlistTrack: Track?
@@ -3561,9 +3562,23 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func cachedVideoBuffers(expectedAccountID: String) async throws -> VideoBufferInventory {
+        try await telegram.cachedVideoBuffers(expectedAccountID: expectedAccountID)
+    }
+
     func clearVideoBuffers() async {
-        do { try await telegram.clearVideoBuffers() }
-        catch { errorMessage = UserFacingError.message(for: error) }
+        let expectedAccountID = activeAccountID ?? "legacy"
+        videoBufferClearError = nil
+        do { try await telegram.clearVideoBuffers(expectedAccountID: expectedAccountID) }
+        catch { videoBufferClearError = videoBufferErrorText(error, fallback: "Could not clear video buffers.") }
+    }
+
+    func videoBufferErrorText(_ error: Error, fallback: String) -> String {
+        if let serviceError = error as? TelegramService.ServiceError, let message = serviceError.errorDescription {
+            return localizedUI(message)
+        }
+        PlaybackDiagnostics.log("video_buffer_operation_failed", error: error)
+        return localizedUI(fallback)
     }
 
     func makeVideoLibrary() -> VideoLibraryModel {

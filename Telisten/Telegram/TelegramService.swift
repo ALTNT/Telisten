@@ -63,6 +63,7 @@ actor TelegramService {
         case paidAuthorizationRequired(String)
         case signUpRequired
         case noConnection
+        case videoBufferClearInProgress
         case downloadRedirect
         case incompleteDownload
         case expiredFileReference
@@ -95,6 +96,7 @@ actor TelegramService {
             case let .paidAuthorizationRequired(email): "Telegram requires paid authorization for this number. Contact \(email)."
             case .signUpRequired: "Create this account in the official Telegram app before signing in here."
             case .noConnection: "The Telegram connection is not ready."
+            case .videoBufferClearInProgress: "Video buffers are being cleared. Try again shortly."
             case .downloadRedirect: "Telegram could not provide this file through TDLib."
             case .incompleteDownload: "The file download ended before all bytes arrived."
             case .expiredFileReference: "This track reference expired. Refresh the music list and try again."
@@ -129,6 +131,18 @@ actor TelegramService {
     private var client: TDLibClient?
     private let fileDownloadGate = TDLibFileDownloadGate()
     private var videoSessions: [UUID: Int] = [:]
+    private var isClearingVideoBuffers = false
+    private struct VideoBufferRecord: Codable {
+        var title: String
+        var isDocument: Bool
+        var pendingRemovals: [VideoBufferRemoval]?
+    }
+    private struct VideoBufferRemoval: Codable, Equatable {
+        var path: String
+        var device: UInt64?
+        var inode: UInt64?
+        var creationDate: Foundation.Date?
+    }
     private var videoDownloadWindows: [UUID: VideoBufferWindow] = [:]
     private var videoPlaybackChoices: [String: (date: Foundation.Date, choice: VideoPlaybackChoice)] = [:]
     private var refreshedFileIDs: [String: Int] = [:]
@@ -1516,12 +1530,19 @@ actor TelegramService {
 
     func beginVideoPlayback(_ video: VideoItem, expectedAccountID: String) throws -> UUID {
         guard accountID == expectedAccountID else { throw CancellationError() }
+        guard !isClearingVideoBuffers else { throw ServiceError.videoBufferClearInProgress }
         let token = UUID()
         videoSessions[token] = video.fileID
-        let key = "video.bufferedFiles.\(accountID)"
-        var ids = Set(UserDefaults.standard.array(forKey: key) as? [Int] ?? [])
-        ids.insert(video.fileID)
-        UserDefaults.standard.set(Array(ids), forKey: key)
+        // Numeric IDs belong to a single TDLib client. Remote IDs survive restarts.
+        if !video.remoteFileID.isEmpty {
+            var records = videoBufferRecords(for: accountID)
+            records[video.remoteFileID] = VideoBufferRecord(
+                title: video.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                isDocument: video.isVideoDocument,
+                pendingRemovals: records[video.remoteFileID]?.pendingRemovals
+            )
+            saveVideoBufferRecords(records, for: accountID)
+        }
         return token
     }
 
@@ -1532,18 +1553,203 @@ actor TelegramService {
         _ = try? await client.cancelDownloadFile(fileId: fileID, onlyIfPending: false)
     }
 
-    func clearVideoBuffers() async throws {
+    func cachedVideoBuffers(expectedAccountID: String) async throws -> VideoBufferInventory {
+        guard accountID == expectedAccountID, !isClearingVideoBuffers else { throw CancellationError() }
         let client = try await requireReadyClient()
-        let key = "video.bufferedFiles.\(accountID)"
-        let ids = UserDefaults.standard.array(forKey: key) as? [Int] ?? []
-        var failed: [Int] = []
-        for id in ids {
-            guard !videoSessions.values.contains(id) else { failed.append(id); continue }
-            do { _ = try await client.deleteFile(fileId: id) }
-            catch { failed.append(id) }
+        guard accountID == expectedAccountID, self.client?.id == client.id,
+              !isClearingVideoBuffers else { throw CancellationError() }
+        let records = videoBufferRecords(for: expectedAccountID)
+        var items: [CachedVideoBuffer] = []
+        var paths: Set<URL> = []
+        var listedVideoBytes: Int64 = 0
+        var documentBytes: Int64 = 0
+        var hasActiveVideoBuffer = !videoSessions.isEmpty
+        // A native video and a document can refer to the same local file.
+        let sortedRecords = records.sorted {
+            $0.value.isDocument == $1.value.isDocument ? $0.key < $1.key : !$0.value.isDocument
         }
-        UserDefaults.standard.set(failed, forKey: key)
-        if !failed.isEmpty { throw ServiceError.telegram("Some video buffers could not be cleared. Try again after closing video playback.") }
+        for (id, record) in sortedRecords {
+            try Task.checkCancellation()
+            guard accountID == expectedAccountID, self.client?.id == client.id,
+                  !isClearingVideoBuffers else { throw CancellationError() }
+            let file = try await videoBufferFile(remoteID: id, client: client)
+            hasActiveVideoBuffer = hasActiveVideoBuffer || file?.local.isDownloadingActive == true
+            let localPath = file?.local.path ?? ""
+            var candidates = localPath.isEmpty ? [] : [localPath]
+            for removal in record.pendingRemovals ?? [] {
+                if try videoBufferRemoval(at: removal.path) == removal {
+                    candidates.append(removal.path)
+                }
+            }
+            for path in candidates {
+                let url = URL(fileURLWithPath: path).standardizedFileURL
+                guard paths.insert(url).inserted else { continue }
+                // TDLib can seek into sparse files; their logical length overstates disk usage.
+                let sizes: URLResourceValues
+                do {
+                    sizes = try url.resourceValues(forKeys: [.fileAllocatedSizeKey, .totalFileAllocatedSizeKey])
+                } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                    continue
+                }
+                guard let bytes = sizes.fileAllocatedSize ?? sizes.totalFileAllocatedSize,
+                      bytes > 0 else { continue }
+                items.append(CachedVideoBuffer(
+                    id: path,
+                    title: record.title.isEmpty ? url.lastPathComponent : record.title,
+                    byteCount: Int64(bytes),
+                    isPartial: path == localPath ? file.map { !$0.local.isDownloadingCompleted } : nil
+                ))
+                if record.isDocument { documentBytes += Int64(bytes) }
+                else { listedVideoBytes += Int64(bytes) }
+            }
+        }
+        guard accountID == expectedAccountID, self.client?.id == client.id,
+              !isClearingVideoBuffers else { throw CancellationError() }
+        // Use TDLib's allocated-byte snapshot for the native video total. The
+        // separately measured rows may have changed while the files were queried.
+        let statistics = try await client.getStorageStatistics(chatLimit: 0)
+        guard accountID == expectedAccountID, self.client?.id == client.id,
+              !isClearingVideoBuffers else { throw CancellationError() }
+        let nativeVideoBytes = videoBufferBytes(in: statistics)
+        return VideoBufferInventory(
+            items: items.sorted { $0.byteCount == $1.byteCount ? $0.id < $1.id : $0.byteCount > $1.byteCount },
+            nativeVideoBytes: nativeVideoBytes,
+            documentBytes: documentBytes,
+            unlistedBytes: hasActiveVideoBuffer || !videoSessions.isEmpty ? 0 : max(0, nativeVideoBytes - listedVideoBytes)
+        )
+    }
+
+    func clearVideoBuffers() async throws {
+        try await clearVideoBuffers(expectedAccountID: accountID)
+    }
+
+    func clearVideoBuffers(expectedAccountID: String) async throws {
+        guard accountID == expectedAccountID else { throw CancellationError() }
+        let cleanupError = ServiceError.telegram("Some video buffers could not be cleared. Try again after closing video playback.")
+        guard !isClearingVideoBuffers, videoSessions.isEmpty else { throw cleanupError }
+        isClearingVideoBuffers = true
+        defer { isClearingVideoBuffers = false }
+        let client = try await requireReadyClient()
+        guard accountID == expectedAccountID, self.client?.id == client.id else { throw CancellationError() }
+        var records = videoBufferRecords(for: expectedAccountID)
+        for (id, var record) in records where record.isDocument {
+            guard accountID == expectedAccountID, self.client?.id == client.id else { throw CancellationError() }
+            let previousRemovals = record.pendingRemovals ?? []
+            var pendingRemovals = previousRemovals
+            do {
+                let file = try await videoBufferFile(remoteID: id, client: client)
+                guard accountID == expectedAccountID, self.client?.id == client.id else { throw CancellationError() }
+                if let file, !file.local.path.isEmpty {
+                    if let removal = try videoBufferRemoval(at: file.local.path), !pendingRemovals.contains(removal) {
+                        pendingRemovals.append(removal)
+                        // TDLib can forget the path even when unlink fails. Persist it before deletion.
+                        record.pendingRemovals = pendingRemovals
+                        records[id] = record
+                        saveVideoBufferRecords(records, for: expectedAccountID)
+                    }
+                    _ = try await client.deleteFile(fileId: file.id)
+                    guard accountID == expectedAccountID, self.client?.id == client.id else { throw CancellationError() }
+                }
+                let remaining = pendingRemovals.filter { removal in
+                    !finishVideoBufferRemoval(
+                        removal, for: expectedAccountID, allowRetry: previousRemovals.contains(removal)
+                    )
+                }
+                record.pendingRemovals = remaining
+                records[id] = remaining.isEmpty ? nil : record
+                saveVideoBufferRecords(records, for: expectedAccountID)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                continue
+            }
+        }
+        guard accountID == expectedAccountID, self.client?.id == client.id else { throw CancellationError() }
+        // Let TDLib remove its classified video files, including records from older app versions.
+        _ = try await client.optimizeStorage(
+            chatIds: nil, chatLimit: 0, count: 0, excludeChatIds: nil, fileTypes: [.fileTypeVideo],
+            immunityDelay: 0, returnDeletedFileStatistics: false, size: 0, ttl: 0
+        )
+        guard accountID == expectedAccountID, self.client?.id == client.id else { throw CancellationError() }
+        let statistics = try await client.getStorageStatistics(chatLimit: 0)
+        guard accountID == expectedAccountID, self.client?.id == client.id else { throw CancellationError() }
+        guard videoBufferBytes(in: statistics) == 0 else { throw cleanupError }
+        let remainingRecords = records.filter { $0.value.isDocument }
+        saveVideoBufferRecords(remainingRecords, for: expectedAccountID)
+        if !remainingRecords.isEmpty { throw cleanupError }
+    }
+
+    private func videoBufferFile(remoteID: String, client: TDLibClient) async throws -> File? {
+        do {
+            return try await client.getRemoteFile(fileType: nil, remoteFileId: remoteID)
+        } catch let error as TDLibKit.Error where error.code == 404 {
+            return nil
+        } catch let error as TDLibKit.Error where error.code == 400 {
+            // Only malformed identifiers are stale records. Other TDLib errors still matter.
+            let message = error.message
+            guard message.hasPrefix("Wrong remote file identifier specified")
+                || message == "Invalid remote file identifier"
+                || message == "Remote file identifier must be non-empty" else { throw error }
+            return nil
+        }
+    }
+
+    private func videoBufferRemoval(at path: String) throws -> VideoBufferRemoval? {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: path)
+            return VideoBufferRemoval(
+                path: path,
+                device: (attributes[.systemNumber] as? NSNumber)?.uint64Value,
+                inode: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+                creationDate: attributes[.creationDate] as? Foundation.Date
+            )
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return nil
+        }
+    }
+
+    private func finishVideoBufferRemoval(
+        _ removal: VideoBufferRemoval, for accountID: String, allowRetry: Bool
+    ) -> Bool {
+        do {
+            guard let current = try videoBufferRemoval(at: removal.path) else { return true }
+            // A new file can reuse the same path; never unlink it using an old record.
+            guard removal.device != nil, removal.inode != nil, removal.creationDate != nil else { return false }
+            guard current == removal else { return true }
+            guard allowRetry else { return false }
+            let url = URL(fileURLWithPath: removal.path).standardizedFileURL
+            let root = storageURL(for: accountID).appendingPathComponent("files", isDirectory: true)
+                .resolvingSymlinksInPath()
+            let target = url.resolvingSymlinksInPath()
+            guard target.path.hasPrefix(root.path + "/"),
+                  FileManager.default.fileExists(atPath: target.path),
+                  try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]).isSymbolicLink == false,
+                  try target.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { return false }
+            try FileManager.default.removeItem(at: target)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func videoBufferBytes(in statistics: StorageStatistics) -> Int64 {
+        statistics.byChat.flatMap(\.byFileType).reduce(0) { total, entry in
+            total + (entry.fileType == .fileTypeVideo ? entry.size : 0)
+        }
+    }
+
+    private func videoBufferRecords(for accountID: String) -> [String: VideoBufferRecord] {
+        guard let data = UserDefaults.standard.data(forKey: "video.bufferRecords.\(accountID)") else { return [:] }
+        return (try? JSONDecoder().decode([String: VideoBufferRecord].self, from: data)) ?? [:]
+    }
+
+    private func saveVideoBufferRecords(_ records: [String: VideoBufferRecord], for accountID: String) {
+        let key = "video.bufferRecords.\(accountID)"
+        if records.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
     }
 
     func videoBytes(_ video: VideoItem, session: UUID, offset: Int64, length: Int32) async throws -> Data {
@@ -2790,6 +2996,8 @@ actor TelegramService {
         try? FileManager.default.removeItem(at: storageURL(for: id))
         // Local file IDs can be reused after deleting the TDLib database.
         UserDefaults.standard.removeObject(forKey: "video.bufferedFiles.\(id)")
+        UserDefaults.standard.removeObject(forKey: "video.bufferedFileTitles.\(id)")
+        UserDefaults.standard.removeObject(forKey: "video.bufferRecords.\(id)")
     }
 
     private var authorizationDefaultsKey: String {

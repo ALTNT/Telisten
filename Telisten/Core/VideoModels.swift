@@ -63,6 +63,20 @@ struct VideoFolder: Identifiable, Hashable, Sendable {
     var title: String
 }
 
+struct CachedVideoBuffer: Identifiable, Sendable {
+    var id: String
+    var title: String
+    var byteCount: Int64
+    var isPartial: Bool?
+}
+
+struct VideoBufferInventory: Sendable {
+    var items: [CachedVideoBuffer]
+    var nativeVideoBytes: Int64
+    var documentBytes: Int64
+    var unlistedBytes: Int64
+}
+
 struct VideoItem: Identifiable, Hashable, Sendable {
     var id: String { "\(chatID):\(messageID)" }
     var chatID: Int64
@@ -79,6 +93,8 @@ struct VideoItem: Identifiable, Hashable, Sendable {
     var hasComments: Bool
     // Older or locally constructed items may not have a message timestamp.
     var date: Date? = nil
+    var remoteFileID: String = ""
+    var isVideoDocument = false
 
     var title: String {
         let line = caption.split(separator: "\n").first.map(String.init) ?? ""

@@ -100,6 +100,7 @@ enum TelegramMapping {
         let width: Int
         let height: Int
         let thumbnail: Data?
+        let isVideoDocument: Bool
         switch message.content {
         case let .messageVideo(value):
             file = value.video.video
@@ -110,6 +111,7 @@ enum TelegramMapping {
             width = value.video.width
             height = value.video.height
             thumbnail = value.video.minithumbnail?.data
+            isVideoDocument = false
         case let .messageDocument(value):
             fileName = value.document.fileName
             mimeType = value.document.mimeType
@@ -121,6 +123,7 @@ enum TelegramMapping {
             width = 0
             height = 0
             thumbnail = value.document.minithumbnail?.data
+            isVideoDocument = true
         default:
             return nil
         }
@@ -130,7 +133,8 @@ enum TelegramMapping {
             duration: duration, size: file.size > 0 ? file.size : file.expectedSize,
             width: width, height: height, thumbnail: thumbnail,
             hasComments: (message.interactionInfo?.replyInfo?.replyCount ?? 0) > 0,
-            date: message.date > 0 ? Date(timeIntervalSince1970: TimeInterval(message.date)) : nil
+            date: message.date > 0 ? Date(timeIntervalSince1970: TimeInterval(message.date)) : nil,
+            remoteFileID: file.remote.id, isVideoDocument: isVideoDocument
         )
     }
 
