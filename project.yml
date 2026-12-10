@@ -59,6 +59,10 @@ targets:
   Telisten-iOS:
     templates: [TelistenApp]
     platform: iOS
+    attributes:
+      SystemCapabilities:
+        com.apple.Siri:
+          enabled: 1
     sources:
       - path: Appicon.icon
         buildPhase: resources
@@ -85,6 +89,11 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
+        INIntentsSupported:
+          - INPlayMediaIntent
+        INSupportedMediaCategories:
+          - INMediaCategoryMusic
+        NSSiriUsageDescription: "Telisten shares matching song titles and artists with Siri so you can play music by voice."
         TelegramAPIID: $(TELEGRAM_API_ID)
         TelegramAPIHash: $(TELEGRAM_API_HASH)
         TelistenKeychainAccessGroupPrefix: $(AppIdentifierPrefix)
@@ -92,6 +101,8 @@ targets:
         NSLocationTemporaryUsageDescriptionDictionary:
           WiFiProxy: "Precise location permission lets Telisten read the Wi-Fi name for automatic proxy switching."
         NSLocalNetworkUsageDescription: "Telisten connects to the SOCKS5 proxy you configured on your local network."
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
         UIBackgroundModes:
           - audio
         UISupportedInterfaceOrientations:

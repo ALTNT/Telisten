@@ -60,12 +60,27 @@
 	</dict>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>INIntentsSupported</key>
+	<array>
+		<string>INPlayMediaIntent</string>
+	</array>
+	<key>INSupportedMediaCategories</key>
+	<array>
+		<string>INMediaCategoryMusic</string>
+	</array>
+	<key>NSSiriUsageDescription</key>
+	<string>Telisten shares matching song titles and artists with Siri so you can play music by voice.</string>
 	<key>TelegramAPIHash</key>
 	<string>$(TELEGRAM_API_HASH)</string>
 	<key>TelegramAPIID</key>
 	<string>$(TELEGRAM_API_ID)</string>
 	<key>TelistenKeychainAccessGroupPrefix</key>
 	<string>$(AppIdentifierPrefix)</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<true/>
+	</dict>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

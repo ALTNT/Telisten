@@ -1302,6 +1302,67 @@ final class AppModel: ObservableObject {
         schedulePlayback(of: track)
     }
 
+    func playSong(named name: String) async throws -> Track? {
+        guard let track = try await findSong(named: name) else { return nil }
+        await playResolvedSong(track)
+        return track
+    }
+
+    func findSong(named name: String, artist: String? = nil) async throws -> Track? {
+        func normalized(_ text: String) -> String {
+            text.replacingOccurrences(of: "_", with: " ")
+                .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+        }
+
+        let query = normalized(name)
+        guard !query.isEmpty, !isAddingAccount else { return nil }
+        let artistQuery = normalized(artist ?? "")
+        func matches(_ track: Track) -> Bool {
+            normalized(track.displayTitle).contains(query)
+                && (artistQuery.isEmpty || normalized(track.artist).contains(artistQuery))
+        }
+
+        let accountID = activeAccountID
+        let local = knownTracks.values.filter { matches($0) }
+        var candidates = local
+        if !local.contains(where: {
+            normalized($0.displayTitle) == query && (artistQuery.isEmpty || normalized($0.artist) == artistQuery)
+        }),
+           phase == .ready, !isDemo, hasCredentials, await telegram.hasAuthorizedSession() {
+            do {
+                candidates += try await telegram.searchAllMusic(query: name)
+                    .filter { matches($0) }
+            } catch {
+                // A partial local match remains usable if Telegram is unavailable.
+                if error is CancellationError || local.isEmpty { throw error }
+            }
+        }
+        try Task.checkCancellation()
+        guard accountID == activeAccountID, !isAddingAccount else { throw CancellationError() }
+
+        return candidates.min { lhs, rhs in
+            let lhsExact = normalized(lhs.displayTitle) == query
+            let rhsExact = normalized(rhs.displayTitle) == query
+            if lhsExact != rhsExact { return lhsExact }
+            if !artistQuery.isEmpty {
+                let lhsExactArtist = normalized(lhs.artist) == artistQuery
+                let rhsExactArtist = normalized(rhs.artist) == artistQuery
+                if lhsExactArtist != rhsExactArtist { return lhsExactArtist }
+            }
+            let lhsCached = cachedIDs.contains(lhs.id)
+            let rhsCached = cachedIDs.contains(rhs.id)
+            if lhsCached != rhsCached { return lhsCached }
+            if lhs.date != rhs.date { return lhs.date > rhs.date }
+            return lhs.id < rhs.id
+        }
+    }
+
+    func playResolvedSong(_ track: Track) async {
+        play(track, from: [track])
+        await waitForPlaybackStart(of: track, until: .now.advanced(by: Self.automaticPlaybackStartTimeout))
+    }
+
     private func resumeRestoredTrack() {
         guard let track = player.track, !player.isLoading else { return }
         if let index = queue.firstIndex(where: { $0.id == track.id }) {

@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import Intents
+#endif
 
 struct SettingsView: View {
     private struct VideoBufferLoadRequest: Equatable {
@@ -60,6 +63,15 @@ struct SettingsView: View {
                     NavigationLink("Bot search") { searchBotSettings }
                 }
                 Section("Playback") {
+                    #if os(iOS)
+                    Button("Siri Playback") {
+                        if INPreferences.siriAuthorizationStatus() == .notDetermined {
+                            INPreferences.requestSiriAuthorization { _ in }
+                        } else if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    #endif
                     NavigationLink("Videos") { videoSettings }
                     NavigationLink {
                         offlineCacheSettings

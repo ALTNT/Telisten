@@ -23,11 +23,14 @@ struct TelistenApp: App {
     @Environment(\.locale) private var locale
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system
     @AppStorage(AppLanguage.storageKey) private var language = AppLanguage.system
-    @StateObject private var model = AppModel()
-    @State private var startupTask: Task<Void, Never>?
+    @StateObject private var model = TelistenApp.playbackModel
+    @MainActor private static let playbackModel = AppModel()
+    @MainActor private static var startupTask: Task<Void, Never>?
     #if os(macOS)
     @NSApplicationDelegateAdaptor(TelistenAppDelegate.self) private var appDelegate
     @AppStorage("floatingLyrics.locked") private var lyricsLocked = false
+    #elseif os(iOS)
+    @UIApplicationDelegateAdaptor(TelistenMediaAppDelegate.self) private var mediaAppDelegate
     #endif
 
     var body: some Scene {
@@ -102,13 +105,20 @@ struct TelistenApp: App {
         #if os(macOS)
         appDelegate.model = model
         #endif
-        if startupTask == nil {
-            startupTask = Task { await model.start() }
-        }
-        await startupTask?.value
+        _ = await Self.startedModel()
         if scenePhase == .active {
             await model.applicationDidBecomeActive()
         }
+    }
+
+    @MainActor
+    static func startedModel() async -> AppModel {
+        // A cold start from Siri and the library window must share one player and session.
+        if startupTask == nil {
+            startupTask = Task { await playbackModel.start() }
+        }
+        await startupTask?.value
+        return playbackModel
     }
 }
 

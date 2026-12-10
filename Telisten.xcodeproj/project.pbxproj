@@ -7,6 +7,15 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A15A00000000000000000303 /* SiriMediaHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000300 /* SiriMediaHandler.swift */; };
+		A15A00000000000000000302 /* SiriMediaHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000300 /* SiriMediaHandler.swift */; };
+		A15A00000000000000000301 /* SiriMediaHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000300 /* SiriMediaHandler.swift */; };
+		A15A00000000000000000203 /* AppShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000200 /* AppShortcuts.strings */; };
+		A15A00000000000000000202 /* AppShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000200 /* AppShortcuts.strings */; };
+		A15A00000000000000000201 /* AppShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000200 /* AppShortcuts.strings */; };
+		A15A00000000000000000103 /* PlaySongIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000100 /* PlaySongIntent.swift */; };
+		A15A00000000000000000102 /* PlaySongIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000100 /* PlaySongIntent.swift */; };
+		A15A00000000000000000101 /* PlaySongIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000100 /* PlaySongIntent.swift */; };
 		0454A092D39A0C796E147CDF /* LyricsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 022F78B1FC165CE43193E9F4 /* LyricsService.swift */; };
 		07BE48A0409B84BA0890B214 /* ListenTogetherContactPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E4160FD92BB8144074EC930 /* ListenTogetherContactPicker.swift */; };
 		080326E075FDB46AA123FA55 /* ListenTogetherContactPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E4160FD92BB8144074EC930 /* ListenTogetherContactPicker.swift */; };
@@ -165,6 +174,16 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A15A00000000000000000300 /* SiriMediaHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriMediaHandler.swift; sourceTree = "<group>"; };
+		A15A00000000000000000210 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = "en.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
+		A15A00000000000000000211 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = zh-Hans; path = "zh-Hans.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
+		A15A00000000000000000212 /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = zh-Hant; path = "zh-Hant.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
+		A15A00000000000000000213 /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = "ja.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
+		A15A00000000000000000214 /* vi */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = vi; path = "vi.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
+		A15A00000000000000000215 /* fr */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = fr; path = "fr.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
+		A15A00000000000000000216 /* es */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = es; path = "es.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
+		A15A00000000000000000217 /* ko */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ko; path = "ko.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
+		A15A00000000000000000100 /* PlaySongIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaySongIntent.swift; sourceTree = "<group>"; };
 		022F78B1FC165CE43193E9F4 /* LyricsService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsService.swift; sourceTree = "<group>"; };
 		0572FBB1255C72296722042E /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		05E2196CD2B35E0C39DC30FE /* UserFacingError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserFacingError.swift; sourceTree = "<group>"; };
@@ -281,6 +300,8 @@
 			children = (
 				0572FBB1255C72296722042E /* AppModel.swift */,
 				381BD7DF773B2759B05771B7 /* TelistenApp.swift */,
+				A15A00000000000000000100 /* PlaySongIntent.swift */,
+				A15A00000000000000000300 /* SiriMediaHandler.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -328,6 +349,7 @@
 				27385ED814DE06E09B62B246 /* Telegram */,
 				7165085D5C89935F74AE3CB3 /* Views */,
 				AC1DF2E4E87F87D02041275E /* Localizable.xcstrings */,
+				A15A00000000000000000200 /* AppShortcuts.strings */,
 				C3DAE2449C18219C395A0F26 /* Telisten-iOS.entitlements */,
 				B708864915D6F412BE934AEE /* Telisten-macOS.entitlements */,
 				BFE6955A199D0D0BC6CE3523 /* VisionAssets.xcassets */,
@@ -506,6 +528,11 @@
 					};
 					7BBF8C60974D198E588A9720 = {
 						ProvisioningStyle = Automatic;
+						SystemCapabilities = {
+							com.apple.Siri = {
+								enabled = 1;
+							};
+						};
 					};
 					F159277ACC51DBD7DE78272F = {
 						ProvisioningStyle = Automatic;
@@ -550,6 +577,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C2734E73E900A23D64312593 /* Localizable.xcstrings in Resources */,
+				A15A00000000000000000201 /* AppShortcuts.strings in Resources */,
 				565CC002E329273547B2CBCB /* Appicon.icon in Resources */,
 				A1C000000000000000000001 /* Icon20.png in Resources */,
 				A1C000000000000000000002 /* Icon20@2x.png in Resources */,
@@ -573,6 +601,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C0990789261CD19826E5AA1E /* Localizable.xcstrings in Resources */,
+				A15A00000000000000000202 /* AppShortcuts.strings in Resources */,
 				46458C50A95FAD058B75A50E /* VisionAssets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -582,6 +611,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				7F7768A01DF7C749D1FDB308 /* Localizable.xcstrings in Resources */,
+				A15A00000000000000000203 /* AppShortcuts.strings in Resources */,
 				C0D2D1A997184D2AAB60D518 /* MacAssets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -602,6 +632,8 @@
 				9704A2624BA169E4D9D41328 /* VideoModels.swift in Sources */,
 				11D6C99EF564927EE6994BA7 /* AppConfiguration.swift in Sources */,
 				1D928C7D3107DE2643D21F28 /* AppModel.swift in Sources */,
+				A15A00000000000000000101 /* PlaySongIntent.swift in Sources */,
+				A15A00000000000000000301 /* SiriMediaHandler.swift in Sources */,
 				EC7C995D876673211AAFC98A /* ArtworkStore.swift in Sources */,
 				60C446DB44413362AD12F26B /* AudioPlayer.swift in Sources */,
 				906A0124FB893A0381F550A9 /* BotSearchView.swift in Sources */,
@@ -652,6 +684,8 @@
 				2BDF94C4F1266E17698C7B17 /* VideoModels.swift in Sources */,
 				ADE42F8901B5B0E976C8F0AF /* AppConfiguration.swift in Sources */,
 				2A6710EAC743CA89E6430207 /* AppModel.swift in Sources */,
+				A15A00000000000000000102 /* PlaySongIntent.swift in Sources */,
+				A15A00000000000000000302 /* SiriMediaHandler.swift in Sources */,
 				77DC65110CE5515DF76946A4 /* ArtworkStore.swift in Sources */,
 				36687CC8CE4C5AEAD723C388 /* AudioPlayer.swift in Sources */,
 				1EC5955C2CBACC302B395E1A /* BotSearchView.swift in Sources */,
@@ -702,6 +736,8 @@
 				ADFEC8430EFC2C5F37AAC1BD /* VideoModels.swift in Sources */,
 				AEB7197EDAACF537A4A159B5 /* AppConfiguration.swift in Sources */,
 				9D4F8EB1019F966D53BCEE9A /* AppModel.swift in Sources */,
+				A15A00000000000000000103 /* PlaySongIntent.swift in Sources */,
+				A15A00000000000000000303 /* SiriMediaHandler.swift in Sources */,
 				9E334BA29740BB2D5E157CB6 /* ArtworkStore.swift in Sources */,
 				EF14D1E81C2B296FE89805FE /* AudioPlayer.swift in Sources */,
 				AC800FDB9CEC777265787BBA /* BotSearchView.swift in Sources */,
@@ -740,6 +776,24 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXVariantGroup section */
+		A15A00000000000000000200 /* AppShortcuts.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				A15A00000000000000000210 /* en */,
+				A15A00000000000000000211 /* zh-Hans */,
+				A15A00000000000000000212 /* zh-Hant */,
+				A15A00000000000000000213 /* ja */,
+				A15A00000000000000000214 /* vi */,
+				A15A00000000000000000215 /* fr */,
+				A15A00000000000000000216 /* es */,
+				A15A00000000000000000217 /* ko */,
+			);
+			name = AppShortcuts.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */
 		08A117CABCB5F92CCCA8FC28 /* Release */ = {
