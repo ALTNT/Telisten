@@ -130,8 +130,32 @@ actor TelegramService {
     private var manager: TDLibClientManager?
     private var client: TDLibClient?
     private let fileDownloadGate = TDLibFileDownloadGate()
+    private static let tdlibCacheLimit: Int64 = 10_000_000_000
+    private enum CacheMaintenanceWork {
+        case check
+        case trim
+    }
+    private var cacheMaintenanceTask: Task<Void, Never>?
+    private var cacheWorkTask: Task<Void, Never>?
+    private var pendingCacheWork: CacheMaintenanceWork?
+    private var isTrimmingTDLibCache = false
+    private var cacheUsers: [Int32: Int] = [:]
     private var videoSessions: [UUID: Int] = [:]
+    private var activeVideoSessions: Set<UUID> = []
+    private var closingVideoSessions: Set<UUID> = []
+    private var unsettledVideoDownloads: Set<Int> = []
+    private enum VideoDownloadSettlement {
+        case closing
+        case automatic
+        case manual
+    }
+    private struct VideoDownloadDiskState: Equatable {
+        let modificationDate: Foundation.Date?
+        let allocatedSize: Int?
+        let fileSize: Int?
+    }
     private var isClearingVideoBuffers = false
+    private var deletingVideoBuffersClientID: Int32?
     private struct VideoBufferRecord: Codable {
         var title: String
         var isDocument: Bool
@@ -1109,6 +1133,8 @@ actor TelegramService {
     private func readSyncDocument(_ file: File, expectedAccountID: String, client: TDLibClient) async throws -> Data {
         let limit = ImportedPlaylistSyncEnvelope.maximumBytes
         guard max(file.size, file.expectedSize) <= Int64(limit) else { throw ImportedPlaylistSyncError.tooLarge }
+        try await beginCacheUse(client)
+        defer { endCacheUse(client) }
         let local = try await client.downloadFile(fileId: file.id, limit: Int64(limit + 1), offset: 0,
             priority: 16, synchronous: true)
         try checkImportedSyncAccount(expectedAccountID, client: client)
@@ -1146,6 +1172,8 @@ actor TelegramService {
         guard try await validateImportedSyncChannel(chatID, ownerID: ownerID, client: client) else {
             throw ImportedPlaylistSyncError.unsafeChannel
         }
+        try await beginCacheUse(client)
+        defer { endCacheUse(client) }
         let data = try encode()
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
         try data.write(to: url, options: .atomic)
@@ -1533,6 +1561,7 @@ actor TelegramService {
         guard !isClearingVideoBuffers else { throw ServiceError.videoBufferClearInProgress }
         let token = UUID()
         videoSessions[token] = video.fileID
+        activeVideoSessions.insert(token)
         // Numeric IDs belong to a single TDLib client. Remote IDs survive restarts.
         if !video.remoteFileID.isEmpty {
             var records = videoBufferRecords(for: accountID)
@@ -1546,16 +1575,129 @@ actor TelegramService {
         return token
     }
 
+    func setVideoPlaybackActive(_ active: Bool, session: UUID) {
+        guard !Task.isCancelled, videoSessions[session] != nil else { return }
+        if active {
+            activeVideoSessions.insert(session)
+        } else {
+            activeVideoSessions.remove(session)
+            resumeCacheMaintenance()
+        }
+    }
+
     func endVideoPlayback(_ token: UUID) async {
         videoDownloadWindows.removeValue(forKey: token)
+        activeVideoSessions.remove(token)
+        defer { resumeCacheMaintenance() }
         guard let fileID = videoSessions.removeValue(forKey: token),
               !videoSessions.values.contains(fileID), let client else { return }
-        _ = try? await client.cancelDownloadFile(fileId: fileID, onlyIfPending: false)
+        closingVideoSessions.insert(token)
+        defer { closingVideoSessions.remove(token) }
+        do {
+            try await beginCacheUse(client)
+        } catch {
+            return
+        }
+        defer { endCacheUse(client) }
+        // Drain the last byte request before cancelling its asynchronous download window.
+        await fileDownloadGate.acquire(fileID: fileID, priority: .playback)
+        do {
+            if self.client?.id == client.id, !videoSessions.values.contains(fileID),
+               unsettledVideoDownloads.contains(fileID) {
+                _ = try await settleVideoDownloads([fileID], client: client, reason: .closing)
+            }
+        } catch {
+            if self.client?.id == client.id {
+                PlaybackDiagnostics.log("video_download_stop_failed fileID=\(fileID)", error: error)
+            }
+        }
+        await fileDownloadGate.release(fileID: fileID)
+    }
+
+    private func shouldYieldVideoSettlement(_ reason: VideoDownloadSettlement, fileIDs: Set<Int>) -> Bool {
+        switch reason {
+        case .closing:
+            return videoSessions.values.contains { fileIDs.contains($0) }
+        case .automatic:
+            return !activeVideoSessions.isEmpty || isClearingVideoBuffers
+        case .manual:
+            return false
+        }
+    }
+
+    private func settleVideoDownloads(_ fileIDs: Set<Int>, client: TDLibClient,
+                                      reason: VideoDownloadSettlement) async throws -> Bool {
+        var paths: Set<String> = []
+        for fileID in fileIDs {
+            try Task.checkCancellation()
+            guard self.client?.id == client.id else { throw CancellationError() }
+            if shouldYieldVideoSettlement(reason, fileIDs: fileIDs) { return false }
+            let local = try await client.getFile(fileId: fileID).local
+            try Task.checkCancellation()
+            guard self.client?.id == client.id else { throw CancellationError() }
+            if shouldYieldVideoSettlement(reason, fileIDs: fileIDs) { return false }
+            if !local.path.isEmpty { paths.insert(local.path) }
+            _ = try await client.cancelDownloadFile(fileId: fileID, onlyIfPending: false)
+        }
+        guard !fileIDs.isEmpty else { return true }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        var previousFiles: [Int: LocalFile] = [:]
+        var previousDiskState: [String: VideoDownloadDiskState] = [:]
+        var quietSince: ContinuousClock.Instant?
+        repeat {
+            try Task.checkCancellation()
+            guard self.client?.id == client.id else { throw CancellationError() }
+            if shouldYieldVideoSettlement(reason, fileIDs: fileIDs) { return false }
+            var files: [Int: LocalFile] = [:]
+            for fileID in fileIDs {
+                let local = try await client.getFile(fileId: fileID).local
+                files[fileID] = local
+                if !local.path.isEmpty { paths.insert(local.path) }
+            }
+            try Task.checkCancellation()
+            guard self.client?.id == client.id else { throw CancellationError() }
+            if shouldYieldVideoSettlement(reason, fileIDs: fileIDs) { return false }
+            var diskState: [String: VideoDownloadDiskState] = [:]
+            for path in paths {
+                // Recreate the URL so Foundation doesn't reuse cached resource values.
+                do {
+                    let values = try URL(fileURLWithPath: path).resourceValues(
+                        forKeys: [.contentModificationDateKey, .fileAllocatedSizeKey, .fileSizeKey]
+                    )
+                    diskState[path] = VideoDownloadDiskState(
+                        modificationDate: values.contentModificationDate,
+                        allocatedSize: values.fileAllocatedSize, fileSize: values.fileSize
+                    )
+                } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                    continue
+                }
+            }
+            // TDLib exposes download activity, but no acknowledgement of file descriptor closure.
+            // Require unchanged download state and disk metadata for two seconds after cancellation.
+            let now = ContinuousClock.now
+            if files.values.contains(where: { $0.isDownloadingActive }) {
+                quietSince = nil
+            } else {
+                if quietSince == nil || files != previousFiles || diskState != previousDiskState {
+                    quietSince = now
+                }
+                if let quietSince, now >= quietSince.advanced(by: .seconds(2)) {
+                    unsettledVideoDownloads.subtract(fileIDs)
+                    return true
+                }
+            }
+            previousFiles = files
+            previousDiskState = diskState
+            try await Task.sleep(for: .milliseconds(250))
+        } while ContinuousClock.now < deadline
+        throw URLError(.timedOut)
     }
 
     func cachedVideoBuffers(expectedAccountID: String) async throws -> VideoBufferInventory {
         guard accountID == expectedAccountID, !isClearingVideoBuffers else { throw CancellationError() }
         let client = try await requireReadyClient()
+        try await beginCacheUse(client)
+        defer { endCacheUse(client) }
         guard accountID == expectedAccountID, self.client?.id == client.id,
               !isClearingVideoBuffers else { throw CancellationError() }
         let records = videoBufferRecords(for: expectedAccountID)
@@ -1628,8 +1770,33 @@ actor TelegramService {
         let cleanupError = ServiceError.telegram("Some video buffers could not be cleared. Try again after closing video playback.")
         guard !isClearingVideoBuffers, videoSessions.isEmpty else { throw cleanupError }
         isClearingVideoBuffers = true
-        defer { isClearingVideoBuffers = false }
+        defer {
+            deletingVideoBuffersClientID = nil
+            isClearingVideoBuffers = false
+            if pendingCacheWork == .trim { pendingCacheWork = .check }
+            resumeCacheMaintenance()
+        }
+        await cacheWorkTask?.value
         let client = try await requireReadyClient()
+        guard accountID == expectedAccountID, self.client?.id == client.id else { throw CancellationError() }
+        // A closed session can still have a byte request or native download draining.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while !closingVideoSessions.isEmpty {
+            guard ContinuousClock.now < deadline else { throw cleanupError }
+            try await Task.sleep(for: .milliseconds(50))
+            guard accountID == expectedAccountID, self.client?.id == client.id else { throw CancellationError() }
+        }
+        // Block new readers only after closing sessions can finish using their download gate.
+        deletingVideoBuffersClientID = client.id
+        while cacheUsers[client.id] != nil {
+            guard ContinuousClock.now < deadline else { throw cleanupError }
+            try await Task.sleep(for: .milliseconds(50))
+            guard accountID == expectedAccountID, self.client?.id == client.id else { throw CancellationError() }
+        }
+        guard try await settleVideoDownloads(unsettledVideoDownloads, client: client, reason: .manual) else {
+            throw cleanupError
+        }
+        try Task.checkCancellation()
         guard accountID == expectedAccountID, self.client?.id == client.id else { throw CancellationError() }
         var records = videoBufferRecords(for: expectedAccountID)
         for (id, var record) in records where record.isDocument {
@@ -1755,6 +1922,8 @@ actor TelegramService {
     func videoBytes(_ video: VideoItem, session: UUID, offset: Int64, length: Int32) async throws -> Data {
         guard offset >= 0, length > 0, offset < video.size else { return Data() }
         let client = try await requireReadyClient()
+        try await beginCacheUse(client)
+        defer { endCacheUse(client) }
         guard videoSessions[session] == video.fileID else { throw CancellationError() }
         let count = min(Int64(length), video.size - offset)
         await fileDownloadGate.acquire(fileID: video.fileID, priority: .playback)
@@ -1770,15 +1939,21 @@ actor TelegramService {
                     }
                     let window = videoDownloadWindows[session]
                     if attempt > 0 || !file.local.isDownloadingActive || window?.contains(offset: offset, length: count) != true {
+                        guard self.client?.id == client.id, videoSessions[session] == video.fileID else {
+                            throw CancellationError()
+                        }
                         let next = VideoBufferWindow(offset: offset, fileSize: video.size)
                         PlaybackDiagnostics.log("video_window_start fileID=\(video.fileID) offset=\(next.offset) length=\(next.length) attempt=\(attempt)")
                         // Keep a bounded continuous transfer running. Waiting for
                         // synchronous:true here can hold the gate indefinitely.
+                        unsettledVideoDownloads.insert(video.fileID)
                         file = try await client.downloadFile(
                             fileId: video.fileID, limit: next.length, offset: next.offset,
                             priority: 32, synchronous: false
                         )
-                        guard videoSessions[session] == video.fileID else { throw CancellationError() }
+                        guard self.client?.id == client.id, videoSessions[session] == video.fileID else {
+                            throw CancellationError()
+                        }
                         videoDownloadWindows[session] = next
                     }
                     var progress = VideoDownloadProgress(now: ProcessInfo.processInfo.systemUptime)
@@ -1826,7 +2001,13 @@ actor TelegramService {
             available = try await client.getFileDownloadedPrefixSize(fileId: file.id, offset: offset).size
         }
         guard available >= length, !file.local.path.isEmpty else { return (nil, available) }
-        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: file.local.path))
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: file.local.path))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            // TDLib can report an evicted partial path until the next download checks it.
+            return (nil, 0)
+        }
         defer { try? handle.close() }
         try handle.seek(toOffset: UInt64(offset))
         let data = try handle.read(upToCount: Int(length)) ?? Data()
@@ -2234,6 +2415,7 @@ actor TelegramService {
 
     func shutdown() async {
         isShuttingDown = true
+        stopCacheMaintenance()
         client = nil
         clientUpdateTask?.cancel()
         proxyUpdateTask?.cancel()
@@ -2350,6 +2532,7 @@ actor TelegramService {
             authorizationState = state
             if case .authorizationStateReady = state {
                 _ = keychain.setTDLibAccount(accountID, authorized: true)
+                startCacheMaintenance(for: created)
             }
             return created
         } catch {
@@ -2364,6 +2547,7 @@ actor TelegramService {
             let tdlibCode = (error as? TDLibKit.Error).map { String($0.code) } ?? "none"
             let readableError = readableLoginError(error)
             PlaybackDiagnostics.log("telegram_client_initialization_failed stage=\(initializationStage) tdlibCode=\(tdlibCode)", error: readableError)
+            stopCacheMaintenance()
             client = nil
             proxyClientReady = false
             clientUpdateTask?.cancel()
@@ -2453,6 +2637,7 @@ actor TelegramService {
         reconnectingClient = true
         defer { reconnectingClient = false }
         closingClientID = expectedClientID
+        stopCacheMaintenance()
         client = nil
         proxyClientReady = false
         connectionState = "connectionStateConnecting"
@@ -2564,6 +2749,7 @@ actor TelegramService {
         if case .authorizationStateReady = value.authorizationState {
             UserDefaults.standard.set(true, forKey: authorizationDefaultsKey)
             _ = keychain.setTDLibAccount(accountID, authorized: true)
+            if proxyClientReady { startCacheMaintenance(for: client) }
         }
     }
 
@@ -2705,6 +2891,8 @@ actor TelegramService {
         priority: AudioTransferPriority = .background
     ) async throws -> Data {
         let client = try await requireReadyClient()
+        try await beginCacheUse(client)
+        defer { endCacheUse(client) }
         var cancellationRetries = 0
         while true {
             await fileDownloadGate.acquire(fileID: fileID, priority: priority)
@@ -2968,9 +3156,138 @@ actor TelegramService {
         return ServiceError.telegram("Telegram could not download this file: \(message)")
     }
 
+    private func startCacheMaintenance(for client: TDLibClient) {
+        guard cacheMaintenanceTask == nil else { return }
+        let clientID = client.id
+        cacheMaintenanceTask = Task { [weak self] in
+            while !Task.isCancelled, self != nil {
+                await self?.requestCacheCheck(clientID: clientID)
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    private func requestCacheCheck(clientID: Int32) {
+        guard !Task.isCancelled, client?.id == clientID, cacheWorkTask == nil else { return }
+        if pendingCacheWork == nil { pendingCacheWork = .check }
+        resumeCacheMaintenance()
+    }
+
+    private func resumeCacheMaintenance() {
+        guard cacheWorkTask == nil, let work = pendingCacheWork, let clientID = client?.id,
+              case .authorizationStateReady? = authorizationState, !isClearingVideoBuffers else { return }
+        // A paused player keeps its session but yields to eviction between byte requests.
+        if work == .trim, cacheUsers[clientID] != nil || !activeVideoSessions.isEmpty || !closingVideoSessions.isEmpty {
+            return
+        }
+        pendingCacheWork = nil
+        isTrimmingTDLibCache = work == .trim
+        cacheWorkTask = Task { await runCacheMaintenance(work, clientID: clientID) }
+    }
+
+    private func runCacheMaintenance(_ work: CacheMaintenanceWork, clientID: Int32) async {
+        guard let client, client.id == clientID else { return }
+        defer {
+            if self.client?.id == clientID {
+                cacheWorkTask = nil
+                isTrimmingTDLibCache = false
+                resumeCacheMaintenance()
+            }
+        }
+        do {
+            try Task.checkCancellation()
+            if work == .trim {
+                let settled = try await settleVideoDownloads(unsettledVideoDownloads, client: client, reason: .automatic)
+                try Task.checkCancellation()
+                guard self.client?.id == clientID else { return }
+                videoDownloadWindows.removeAll()
+                // Playback may resume while the cancellation and quiet period are in flight.
+                guard settled, activeVideoSessions.isEmpty, !isClearingVideoBuffers else {
+                    pendingCacheWork = .trim
+                    return
+                }
+                // Keep new readers out while TDLib evicts files and verifies the result.
+                _ = try await client.optimizeStorage(
+                    chatIds: nil, chatLimit: 0, count: Int(Int32.max), excludeChatIds: nil, fileTypes: nil,
+                    // TDLib can report inactivity before closing a recently written file.
+                    immunityDelay: 2, returnDeletedFileStatistics: false, size: Self.tdlibCacheLimit,
+                    ttl: Int(Int32.max)
+                )
+            }
+            // A fresh scan includes temp files and can see files that TDLib failed to unlink.
+            let statistics = try await client.getStorageStatistics(chatLimit: 0)
+            try Task.checkCancellation()
+            guard self.client?.id == clientID else { return }
+            let bytes = reclaimableCacheBytes(in: statistics)
+            guard bytes > Self.tdlibCacheLimit else { return }
+            switch work {
+            case .check:
+                pendingCacheWork = .trim
+            case .trim:
+                PlaybackDiagnostics.log("telegram_cache_above_limit bytes=\(bytes) limit=\(Self.tdlibCacheLimit)")
+            }
+        } catch {
+            if !Task.isCancelled { PlaybackDiagnostics.log("telegram_cache_maintenance_failed", error: error) }
+        }
+    }
+
+    private func reclaimableCacheBytes(in statistics: StorageStatistics) -> Int64 {
+        // Match TDLib's default optimizer exemptions so they don't trigger futile trims.
+        statistics.byChat.flatMap(\.byFileType).reduce(0) { total, entry in
+            switch entry.fileType {
+            case .fileTypeSticker, .fileTypeProfilePhoto, .fileTypeThumbnail,
+                 .fileTypeWallpaper, .fileTypeNotificationSound, .fileTypeSecretThumbnail:
+                return total
+            default:
+                return total + entry.size
+            }
+        }
+    }
+
+    private func beginCacheUse(_ client: TDLibClient) async throws {
+        // A capacity check can run alongside playback. Only an eviction blocks new readers.
+        while self.client?.id == client.id {
+            try Task.checkCancellation()
+            if isTrimmingTDLibCache, let task = cacheWorkTask {
+                await task.value
+            } else if deletingVideoBuffersClientID == client.id {
+                try await Task.sleep(for: .milliseconds(50))
+            } else {
+                break
+            }
+        }
+        try Task.checkCancellation()
+        guard self.client?.id == client.id else { throw CancellationError() }
+        cacheUsers[client.id, default: 0] += 1
+    }
+
+    private func endCacheUse(_ client: TDLibClient) {
+        if let count = cacheUsers[client.id] {
+            cacheUsers[client.id] = count > 1 ? count - 1 : nil
+        }
+        resumeCacheMaintenance()
+    }
+
+    private func stopCacheMaintenance() {
+        cacheMaintenanceTask?.cancel()
+        cacheMaintenanceTask = nil
+        cacheWorkTask?.cancel()
+        cacheWorkTask = nil
+        pendingCacheWork = nil
+        isTrimmingTDLibCache = false
+        closingVideoSessions.removeAll()
+        unsettledVideoDownloads.removeAll()
+    }
+
     private func closeClient() async {
         connectionState = "unknown"
+        stopCacheMaintenance()
         videoSessions.removeAll()
+        activeVideoSessions.removeAll()
         videoDownloadWindows.removeAll()
         videoPlaybackChoices.removeAll()
         guard let client else { return }

@@ -22,6 +22,7 @@ final class VideoPlaybackModel: ObservableObject {
     private var timeControlObservation: NSKeyValueObservation?
     private var timeObserver: Any?
     private var loadTask: Task<Void, Never>?
+    private var playbackActivityTask: Task<Void, Never>?
     private var generation = UUID()
     private var hasRestoredProgress = false
     private var canSaveProgress = false
@@ -44,6 +45,7 @@ final class VideoPlaybackModel: ObservableObject {
                 let buffering = self.player.currentItem != nil
                     && self.player.currentItem?.status != .failed && status == .waitingToPlayAtSpecifiedRate
                 if self.isBuffering != buffering { self.isBuffering = buffering }
+                self.updatePlaybackActivity()
                 PlaybackDiagnostics.log("video_state status=\(status.rawValue) reason=\(reason) time=\(self.player.currentTime().seconds)")
             }
         }
@@ -95,9 +97,8 @@ final class VideoPlaybackModel: ObservableObject {
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == requestID else { return }
                         if status == .failed {
-                            self.isBuffering = false
+                            self.stop()
                             self.errorMessage = failed ?? localizedUI("This video format is not supported on this device.")
-                            self.isLoading = false
                         } else if status == .readyToPlay {
                             self.restoreProgress(requestID: requestID)
                         }
@@ -111,11 +112,13 @@ final class VideoPlaybackModel: ObservableObject {
                 guard generation == requestID else { return }
                 errorMessage = localizedUI(TelegramService.ServiceError.videoBufferClearInProgress.localizedDescription)
                 isLoading = false
-            } catch is CancellationError { }
+            } catch is CancellationError {
+                if generation == requestID { stop() }
+            }
             catch {
                 guard generation == requestID else { return }
+                stop()
                 errorMessage = error is AVError ? error.localizedDescription : UserFacingError.message(for: error)
-                isLoading = false
             }
         }
     }
@@ -132,8 +135,18 @@ final class VideoPlaybackModel: ObservableObject {
                 self.canSaveProgress = true
                 self.isLoading = false
                 if self.wantsPlayback { self.player.play() }
+                self.updatePlaybackActivity()
             }
         }
+    }
+
+    private func updatePlaybackActivity() {
+        guard !isLoading, let session else { return }
+        // AVKit controls can pause or resume AVPlayer directly.
+        let active = player.timeControlStatus != .paused
+        let service = service
+        playbackActivityTask?.cancel()
+        playbackActivityTask = Task { await service.setVideoPlaybackActive(active, session: session) }
     }
 
     private func saveProgress() {
@@ -151,6 +164,7 @@ final class VideoPlaybackModel: ObservableObject {
         wantsPlayback = false
         saveProgress()
         player.pause()
+        updatePlaybackActivity()
     }
 
     func stop() {
@@ -161,6 +175,8 @@ final class VideoPlaybackModel: ObservableObject {
         generation = UUID()
         loadTask?.cancel()
         loadTask = nil
+        playbackActivityTask?.cancel()
+        playbackActivityTask = nil
         player.pause()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
