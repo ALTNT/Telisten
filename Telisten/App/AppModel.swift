@@ -131,7 +131,8 @@ final class AppModel: ObservableObject {
 
     var canOpenLibrary: Bool {
         guard !isAddingAccount else { return false }
-        return !accounts.isEmpty || !cachedIDs.isEmpty || !playlists.isEmpty || !importedPlaylists.isEmpty
+        // iCloud Keychain can restore account profiles without a local Telegram session.
+        return phase == .ready || canOpenOfflineLibrary
     }
 
     private var canOpenOfflineLibrary: Bool {
@@ -248,6 +249,7 @@ final class AppModel: ObservableObject {
         restoreSearchBots()
         restoreAccounts()
         restoreLibrary()
+        if !accounts.isEmpty { phase = .connecting }
         player.objectWillChange
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -320,7 +322,9 @@ final class AppModel: ObservableObject {
 
             do {
                 phase = .connecting
-                allChats = mergedChats(try await telegram.restoreSession(), with: playlists)
+                let restoredChats = try await telegram.restoreSession()
+                guard await telegram.hasAuthorizedSession() else { continue }
+                allChats = mergedChats(restoredChats, with: playlists)
                 await refreshActiveAccountProfile()
                 applyMusicChatIndex()
                 await refreshPlaylists()
@@ -362,6 +366,8 @@ final class AppModel: ObservableObject {
     func requestCode(phone: String) async {
         stopQRCodeLogin()
         passwordRequestedByQRCode = false
+        // A synced profile may belong to a different user. Match it only after authorization.
+        if !isAddingAccount, activeAccount != nil { await addAccount() }
         loginPhone = phone
         await performLoginWork {
             let result = try await telegram.sendCode(to: phone)
@@ -3156,7 +3162,12 @@ final class AppModel: ObservableObject {
             return
         }
         do {
-            allChats = mergedChats(try await telegram.restoreSession(), with: playlists)
+            let restoredChats = try await telegram.restoreSession()
+            guard await telegram.hasAuthorizedSession() else {
+                phase = .signedOut
+                return
+            }
+            allChats = mergedChats(restoredChats, with: playlists)
             await refreshActiveAccountProfile()
             applyMusicChatIndex()
             await refreshPlaylists()

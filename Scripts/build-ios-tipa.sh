@@ -14,6 +14,8 @@ framework_artifacts_dir="$source_packages_dir/artifacts/tdlibframework/TDLibFram
 framework_bundle="$framework_artifacts_dir/TDLibFramework.xcframework"
 app="$build_root/Products/Release-iphoneos/Telisten.app"
 tipa="$project_dir/Telisten-iOS-16.3.tipa"
+# Match the existing TrollStore installation without changing ordinary Release builds.
+tipa_bundle_id=ad.neko.player
 
 mkdir -p "$tmp_root" "$source_packages_dir" "$build_root/Products" "$build_root/Intermediates"
 chmod 700 "$tmp_root"
@@ -55,6 +57,7 @@ xcodebuild \
   -clonedSourcePackagesDirPath "$source_packages_dir" \
   SYMROOT="$build_root/Products" \
   OBJROOT="$build_root/Intermediates" \
+  TELISTEN_IOS_BUNDLE_ID="$tipa_bundle_id" \
   CODE_SIGNING_ALLOWED=NO \
   build 2>&1 | tee "$build_log"
 
@@ -84,6 +87,10 @@ package_entitlements="$tipa_work_dir/Telisten.entitlements"
 cp "$project_dir/Telisten/Telisten-iOS.entitlements" "$package_entitlements"
 keychain_prefix=$(/usr/libexec/PlistBuddy -c 'Print :TelistenKeychainAccessGroupPrefix' "$app/Info.plist")
 bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
+if [ "$bundle_id" != "$tipa_bundle_id" ]; then
+  echo "Expected TrollStore bundle ID $tipa_bundle_id, got $bundle_id" >&2
+  exit 1
+fi
 /usr/libexec/PlistBuddy -c "Set :keychain-access-groups:0 ${keychain_prefix}${bundle_id}" "$package_entitlements"
 for framework in "$packaged_app"/Frameworks/*.framework; do
   [ -d "$framework" ] || continue

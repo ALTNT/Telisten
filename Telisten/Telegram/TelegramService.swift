@@ -385,13 +385,21 @@ actor TelegramService {
     func restoreSession() async throws -> [MusicChat] {
         let client = try await requireClient()
         let state = try await client.getAuthorizationState()
+        guard self.client?.id == client.id else { throw CancellationError() }
         authorizationState = state
-        guard case .authorizationStateReady = state else {
+        switch state {
+        case .authorizationStateReady:
+            _ = keychain.setTDLibAccount(accountID, authorized: true)
+            return try await loadChats()
+        case .authorizationStateWaitTdlibParameters, .authorizationStateClosing, .authorizationStateClosed:
+            // A transient client state does not invalidate the saved session.
+            throw ServiceError.noConnection
+        default:
+            // TDLib requires login again. Clear the hint used by hasAuthorizedSession().
+            UserDefaults.standard.set(false, forKey: authorizationDefaultsKey)
             _ = keychain.setTDLibAccount(accountID, authorized: false)
             return []
         }
-        _ = keychain.setTDLibAccount(accountID, authorized: true)
-        return try await loadChats()
     }
 
     func currentAccount() async throws -> TelegramAccount {

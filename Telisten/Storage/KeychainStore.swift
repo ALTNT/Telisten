@@ -2,10 +2,11 @@ import Foundation
 import Security
 
 final class KeychainStore: @unchecked Sendable {
-#if os(macOS)
-    private static let defaultService = "com.telisten.player"
+#if os(iOS)
+    // Keep the original TrollStore keychain service while isolating Personal Team builds.
+    private static let defaultService = Bundle.main.bundleIdentifier ?? "com.telisten.player"
 #else
-    private static let defaultService = "ad.neko.player"
+    private static let defaultService = "com.telisten.player"
 #endif
     private static let accessGroupPrefixInfoKey = "TelistenKeychainAccessGroupPrefix"
 

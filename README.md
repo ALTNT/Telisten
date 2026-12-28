@@ -51,6 +51,8 @@ open Telisten.xcodeproj
 
 Select `Telisten-iOS`, `Telisten-macOS`, or `Telisten-visionOS`, choose your signing team, and run. Review and trust the pinned `TLCodingMacros` macro if prompted. Add `--demo` to a Debug scheme to explore without logging in. XcodeGen is only needed when changing `project.yml`.
 
+For everyday iPhone use with a free Personal Team, select **Telisten-Personal**. Run uses optimized code without attaching the debugger. Like Debug, it omits Siri and Wi-Fi name access. See [Personal 构建与 Wi-Fi 自动续签](Scripts/Personal-iOS.md) for optional Mac-based renewal over Wi-Fi or USB.
+
 To build an iOS 16.3 package for TrollStore, run `./Scripts/build-ios-tipa.sh`. It creates `Telisten-iOS-16.3.tipa` in the repository root. The packaging step embeds and verifies an ad-hoc signature with the Wi-Fi information entitlement so the installer can preserve it.
 
 To build the universal macOS 13 DMG, run `./Scripts/build-macos-dmg.sh`. In addition to Xcode, this requires CMake; the script uses the system Git, Make, Perl, and Python 3 tools. It rebuilds the pinned TDLib and its existing OpenSSL 3.1.5 dependency for macOS 13 instead of linking the upstream archive's macOS 15 objects. The first build downloads OpenSSL sources and compiles both architectures; later builds reuse `/private/tmp/TelistenMacTDLib`. Set `TELISTEN_MAC_TDLIB_BUILD_ROOT` to relocate this cache or `TELISTEN_TDLIB_JOBS` to change its default four build jobs. Each architecture's object deployment versions are checked before packaging; incompatible objects fail the build instead of being hidden.

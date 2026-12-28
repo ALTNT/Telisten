@@ -46,7 +46,7 @@ final class AudioPlayer: ObservableObject {
     private var timeControlObservation: NSKeyValueObservation?
     private var streamingResource: StreamingAudioResource?
     private var streamingLoadTask: Task<Void, Never>?
-    private let resourceLoaderQueue = DispatchQueue(label: "ad.neko.player.resource-loader")
+    private let resourceLoaderQueue = DispatchQueue(label: "com.telisten.player.resource-loader")
     private var wantsPlayback = false
     private var volumeBeforeMute: Float = 1
     private var pendingStartTime: TimeInterval?

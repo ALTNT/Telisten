@@ -1,6 +1,10 @@
 name: Telisten
+configs:
+  Debug: debug
+  Release: release
+  Personal: release
 options:
-  bundleIdPrefix: ad.neko
+  bundleIdPrefix: com.telisten
   deploymentTarget:
     iOS: "16.3"
     macOS: "13.0"
@@ -33,6 +37,7 @@ targetTemplates:
     configFiles:
       Debug: Config/Telisten.xcconfig
       Release: Config/Telisten.xcconfig
+      Personal: Config/Telisten.xcconfig
     sources:
       - path: Telisten
         excludes:
@@ -49,7 +54,7 @@ targetTemplates:
     settings:
       base:
         PRODUCT_NAME: Telisten
-        PRODUCT_BUNDLE_IDENTIFIER: ad.neko.player
+        PRODUCT_BUNDLE_IDENTIFIER: com.telisten.player
         INFOPLIST_KEY_CFBundleDisplayName: Telisten
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.music
         INFOPLIST_KEY_NSHumanReadableCopyright: "Copyright © 2026 Kitta Ltd"
@@ -59,10 +64,6 @@ targets:
   Telisten-iOS:
     templates: [TelistenApp]
     platform: iOS
-    attributes:
-      SystemCapabilities:
-        com.apple.Siri:
-          enabled: 1
     sources:
       - path: Appicon.icon
         buildPhase: resources
@@ -117,13 +118,19 @@ targets:
           - UIInterfaceOrientationLandscapeRight
     settings:
       base:
-        CODE_SIGN_ENTITLEMENTS: Telisten/Telisten-iOS.entitlements
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIBackgroundModes: audio
+      configs:
+        # Debug and Personal use the default keychain group without Siri or Wi-Fi access.
+        Release:
+          # Scope the TIPA override to this app, leaving Swift package resource bundles intact.
+          TELISTEN_IOS_BUNDLE_ID: com.telisten.player
+          PRODUCT_BUNDLE_IDENTIFIER: $(TELISTEN_IOS_BUNDLE_ID)
+          CODE_SIGN_ENTITLEMENTS: Telisten/Telisten-iOS.entitlements
   Telisten-macOS:
     templates: [TelistenApp]
     platform: macOS
@@ -173,6 +180,21 @@ targets:
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
 schemes:
+  Telisten-Personal:
+    build:
+      targets:
+        Telisten-iOS: all
+    run:
+      config: Personal
+      debugEnabled: false
+    test:
+      config: Debug
+    profile:
+      config: Personal
+    analyze:
+      config: Debug
+    archive:
+      config: Release
   Telisten-iOS:
     build:
       targets:

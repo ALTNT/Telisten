@@ -1,0 +1,3 @@
+#!/bin/sh
+# Login Items displays the executable's name. Keep Python behind this entry point.
+exec /usr/bin/python3 "$(dirname "$0")/renew-ios.py" renew
