@@ -23,6 +23,9 @@ final class TelegramProxyController: NSObject, ObservableObject {
     private var refreshRevision = 0
     private var lastProxyDiagnostic: String?
     private var wifiNetworkState = WiFiProxyNetworkState()
+    private var localInterface: NWInterface.InterfaceType?
+    private var localNetworkState = LocalProxyNetworkState()
+    private var localProbe: TelegramProxyTCPProbe?
     private var pollingTask: Task<Void, Never>?
     #if os(iOS)
     private let locationManager = CLLocationManager()
@@ -46,9 +49,14 @@ final class TelegramProxyController: NSObject, ObservableObject {
         started = true
         monitor.pathUpdateHandler = { [weak self] path in
             let wifi = path.usesInterfaceType(.wifi)
+            let wired = path.usesInterfaceType(.wiredEthernet)
+            // A VPN can hide the underlying Wi-Fi interface on the default path.
+            let wifiBehindVPN = path.usesInterfaceType(.other)
+                && path.availableInterfaces.contains { $0.type == .wifi }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isWiFi = wifi
+                self.localInterface = wifi || wifiBehindVPN ? .wifi : (wired ? .wiredEthernet : nil)
                 if !wifi {
                     _ = self.wifiNetworkState.update(isWiFi: false, ssid: nil, canReadSSID: true)
                 }
@@ -61,7 +69,7 @@ final class TelegramProxyController: NSObject, ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(15))
                 guard !Task.isCancelled, let self else { return }
-                if self.configuration.mode == .automatic {
+                if self.configuration.mode == .automatic || self.configuration.mode == .localNetwork {
                     await self.refresh()
                 }
             }
@@ -100,7 +108,10 @@ final class TelegramProxyController: NSObject, ObservableObject {
             }
             return
         }
-        guard let proxy = configuration.selectedProxy(isWiFi: isWiFi || wifiNetworkState.ssid != nil, ssid: wifiNetworkState.ssid) else {
+        let selected = configuration.mode == .localNetwork
+            ? configuration.proxy.normalized
+            : configuration.selectedProxy(isWiFi: isWiFi || wifiNetworkState.ssid != nil, ssid: wifiNetworkState.ssid)
+        guard let proxy = selected else {
             proxyTestResult = localizedUI("No SOCKS5 proxy is selected for this network. Save a fixed proxy or a matching Wi-Fi rule first.")
             return
         }
@@ -162,6 +173,27 @@ final class TelegramProxyController: NSObject, ObservableObject {
     func refresh() async {
         refreshRevision += 1
         let revision = refreshRevision
+        localProbe?.cancel()
+        localProbe = nil
+        if configuration.mode == .localNetwork {
+            currentSSID = nil
+            wifiDetectionMessage = nil
+            wifiNetworkState = WiFiProxyNetworkState()
+            let proxy = configuration.proxy.normalized
+            if let localInterface, let probe = try? TelegramProxyTCPProbe(proxy: proxy, localInterface: localInterface) {
+                localProbe = probe
+                let available = (try? await probe.run()) != nil
+                // A path or settings change can supersede a pending handshake.
+                guard revision == refreshRevision else { return }
+                localProbe = nil
+                localNetworkState.update(proxy: proxy, available: available)
+            } else {
+                localNetworkState = LocalProxyNetworkState()
+            }
+            await applyProxy(localNetworkState.activeProxy, routingSSID: nil, revision: revision)
+            return
+        }
+        localNetworkState = LocalProxyNetworkState()
         var ssid: String?
         #if os(iOS)
         ssid = await withCheckedContinuation { continuation in
@@ -205,9 +237,13 @@ final class TelegramProxyController: NSObject, ObservableObject {
         #endif
         // A VPN can expose a different default path while Wi-Fi is connected.
         let proxy = configuration.selectedProxy(isWiFi: isWiFi || routingSSID != nil, ssid: routingSSID)
+        await applyProxy(proxy, routingSSID: routingSSID, revision: revision)
+    }
+
+    private func applyProxy(_ proxy: SOCKS5ProxyConfiguration?, routingSSID: String?, revision: Int) async {
         let webProxy = configuration.mode == .web ? configuration.webProxy?.normalized : nil
         let target = configuration.mode == .web ? "WEB" : proxy.map { "SOCKS5 \($0.server):\($0.port)" } ?? "direct"
-        let selection = "mode=\(configuration.mode.rawValue) rules=\(configuration.wifiRules.count) matchedWiFi=\(routingSSID.map { name in configuration.wifiRules.contains { $0.ssid == name } } ?? false) ssidRetained=\(ssid == nil && routingSSID != nil) target=\(target)"
+        let selection = "mode=\(configuration.mode.rawValue) rules=\(configuration.wifiRules.count) matchedWiFi=\(routingSSID.map { name in configuration.wifiRules.contains { $0.ssid == name } } ?? false) ssidRetained=\(currentSSID == nil && routingSSID != nil) target=\(target)"
         if selection != lastProxyDiagnostic {
             PlaybackDiagnostics.log("proxy_configuration_selected \(selection)")
             lastProxyDiagnostic = selection
@@ -252,6 +288,7 @@ extension TelegramProxyController: CLLocationManagerDelegate {
 @MainActor
 private final class TelegramProxyTCPProbe {
     private let connection: NWConnection
+    private let handshake: SOCKS5ProxyConfiguration?
     private var continuation: CheckedContinuation<Void, Error>?
     private var timeoutTask: Task<Void, Never>?
     private var localNetworkDenied = false
@@ -274,10 +311,17 @@ private final class TelegramProxyTCPProbe {
         }
     }
 
-    init(proxy: SOCKS5ProxyConfiguration) throws {
+    init(proxy: SOCKS5ProxyConfiguration, localInterface: NWInterface.InterfaceType? = nil) throws {
         guard proxy.isValid, let value = UInt16(proxy.normalized.port),
               let port = NWEndpoint.Port(rawValue: value) else { throw ProbeError.invalidConfiguration }
-        connection = NWConnection(host: NWEndpoint.Host(proxy.normalized.server), port: port, using: .tcp)
+        let parameters = NWParameters.tcp
+        if let localInterface { parameters.requiredInterfaceType = localInterface }
+        handshake = localInterface == nil ? nil : proxy
+        connection = NWConnection(host: NWEndpoint.Host(proxy.normalized.server), port: port, using: parameters)
+    }
+
+    func cancel() {
+        finish(.failure(CancellationError()))
     }
 
     func run() async throws {
@@ -287,10 +331,10 @@ private final class TelegramProxyTCPProbe {
                 Task { @MainActor [weak self] in self?.receive(state) }
             }
             connection.start(queue: DispatchQueue(label: "Telisten.proxy-tcp-test"))
-            // Allow time for the first local-network permission prompt. A
-            // waiting/denied path may become ready after the user grants it.
+            // Manual tests allow time for the permission prompt. Automatic
+            // checks retry on the next poll if the prompt is still open.
             timeoutTask = Task { [self] in
-                do { try await Task.sleep(for: .seconds(15)) }
+                do { try await Task.sleep(for: .seconds(handshake == nil ? 15 : 4)) }
                 catch { return }
                 if self.localNetworkDenied {
                     self.finish(.failure(ProbeError.localNetworkDenied))
@@ -308,7 +352,12 @@ private final class TelegramProxyTCPProbe {
             localNetworkDenied = true
         }
         switch state {
-        case .ready: finish(.success(()))
+        case .ready:
+            guard let handshake else {
+                finish(.success(()))
+                return
+            }
+            checkSOCKS5(handshake)
         case let .waiting(error):
             waitingError = error
             // Network.framework can keep refused TCP connections in waiting
@@ -322,6 +371,47 @@ private final class TelegramProxyTCPProbe {
             else { finish(.failure(ProbeError.network(String(describing: error)))) }
         default: break
         }
+    }
+
+    private func checkSOCKS5(_ proxy: SOCKS5ProxyConfiguration) {
+        let method: UInt8 = proxy.username.isEmpty && proxy.password.isEmpty ? 0 : 2
+        exchange(Data([5, 1, method]), expecting: Data([5, method])) { [weak self] in
+            guard let self else { return }
+            guard method == 2 else {
+                self.finish(.success(()))
+                return
+            }
+            // Send credentials only after the server selects username/password auth.
+            var request = Data([1, UInt8(proxy.username.utf8.count)])
+            request.append(contentsOf: proxy.username.utf8)
+            request.append(UInt8(proxy.password.utf8.count))
+            request.append(contentsOf: proxy.password.utf8)
+            self.exchange(request, expecting: Data([1, 0])) { [weak self] in
+                self?.finish(.success(()))
+            }
+        }
+    }
+
+    private func exchange(_ request: Data, expecting reply: Data, success: @escaping @MainActor @Sendable () -> Void) {
+        connection.send(content: request, completion: .contentProcessed { [weak self] error in
+            Task { @MainActor in
+                guard let self, self.continuation != nil else { return }
+                if let error {
+                    self.finish(.failure(error))
+                    return
+                }
+                self.connection.receive(minimumIncompleteLength: 2, maximumLength: 2) { [weak self] data, _, _, error in
+                    Task { @MainActor in
+                        guard let self, self.continuation != nil else { return }
+                        guard error == nil, data == reply else {
+                            self.finish(.failure(ProbeError.invalidConfiguration))
+                            return
+                        }
+                        success()
+                    }
+                }
+            }
+        })
     }
 
     private func finish(_ result: Result<Void, Error>) {

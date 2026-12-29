@@ -16,6 +16,7 @@ struct TelegramProxySettingsView: View {
                         Text("SOCKS5 proxy").tag(TelegramProxyConfiguration.Mode.proxy)
                         Text("WEB proxy").tag(TelegramProxyConfiguration.Mode.web)
                         Text("Automatic by Wi-Fi").tag(TelegramProxyConfiguration.Mode.automatic)
+                        Text("Automatic when local proxy is available").tag(TelegramProxyConfiguration.Mode.localNetwork)
                     }
                     LabeledContent("Applied connection", value: controller.status)
                     Button("Test saved proxy") {
@@ -76,8 +77,14 @@ struct TelegramProxySettingsView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if draft.mode == .proxy || (draft.mode == .automatic && draft.useProxyForOtherNetworks) {
-                    Section("SOCKS5 server") { proxyFields($draft.proxy) }
+                if draft.mode == .proxy || draft.mode == .localNetwork || (draft.mode == .automatic && draft.useProxyForOtherNetworks) {
+                    Section("SOCKS5 server") {
+                        proxyFields($draft.proxy)
+                        if draft.mode == .localNetwork {
+                            Text("Allow local network access. Telisten uses SOCKS5 when available and otherwise follows system routing.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 if draft.mode == .web {
                     Section {

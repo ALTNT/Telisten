@@ -26405,6 +26405,110 @@
         }
       }
     },
+    "Automatic when local proxy is available": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic when local proxy is available"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "局域网代理可用时自动切换"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "區網代理可用時自動切換"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LANプロキシが利用可能なときに自動切り替え"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tự chuyển khi có proxy mạng LAN"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Basculement automatique si le proxy local est disponible"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cambio automático si el proxy local está disponible"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "로컬 네트워크 프록시 사용 가능 시 자동 전환"
+          }
+        }
+      }
+    },
+    "Allow local network access. Telisten uses SOCKS5 when available and otherwise follows system routing.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow local network access. Telisten uses SOCKS5 when available and otherwise follows system routing."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请允许访问本地网络。SOCKS5 代理可用时自动启用，否则使用直连 / 系统 VPN。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請允許存取本機網路。SOCKS5 代理可用時自動啟用，否則使用直連 / 系統 VPN。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルネットワークへのアクセスを許可してください。SOCKS5 が利用可能なときはプロキシを使い、それ以外はシステムの経路に従います。"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cho phép truy cập mạng cục bộ. Telisten dùng SOCKS5 khi khả dụng, nếu không sẽ dùng định tuyến của hệ thống."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Autorisez l’accès au réseau local. Telisten utilise SOCKS5 lorsqu’il est disponible et suit sinon le routage du système."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permite el acceso a la red local. Telisten usa SOCKS5 si está disponible y, en caso contrario, sigue el enrutamiento del sistema."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "로컬 네트워크 접근을 허용하세요. Telisten은 SOCKS5를 사용할 수 있으면 이를 사용하고, 그렇지 않으면 시스템 라우팅을 따릅니다."
+          }
+        }
+      }
+    },
     "Applied connection": {
       "localizations": {
         "en": {

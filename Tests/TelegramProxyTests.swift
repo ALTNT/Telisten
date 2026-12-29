@@ -29,6 +29,32 @@ enum TelegramProxyTests {
         let legacy = try JSONEncoder().encode(settings)
         precondition(!String(decoding: legacy, as: UTF8.self).contains("webProxy"))
         precondition(restored.webProxy == nil)
+        var localSettings = TelegramProxyConfiguration()
+        localSettings.mode = .localNetwork
+        precondition(!localSettings.isValid)
+        localSettings.proxy = lan
+        precondition(localSettings.isValid)
+        let restoredLocal = try JSONDecoder().decode(TelegramProxyConfiguration.self, from: JSONEncoder().encode(localSettings))
+        precondition(restoredLocal == localSettings)
+        // A saved address alone must not enable the proxy before a successful check.
+        precondition(localSettings.selectedProxy(isWiFi: true, ssid: nil) == nil)
+        var local = LocalProxyNetworkState()
+        local.update(proxy: lan, available: false)
+        precondition(local.activeProxy == nil)
+        local.update(proxy: lan, available: true)
+        local.update(proxy: lan, available: false)
+        precondition(local.activeProxy == lan)
+        local.update(proxy: lan, available: true)
+        local.update(proxy: lan, available: false)
+        precondition(local.activeProxy == lan)
+        local.update(proxy: lan, available: false)
+        precondition(local.activeProxy == nil)
+        local.update(proxy: lan, available: true)
+        local.update(proxy: remote, available: false)
+        precondition(local.activeProxy == nil)
+        local.update(proxy: lan, available: true)
+        local = LocalProxyNetworkState()
+        precondition(local.activeProxy == nil)
         let webProxy = WebProxyConfiguration(
             server: " Proxy.Example.Org ", path: " /telegram/web/ ", secret: "cAABAgMEBQYHCAkKCwwNDg8"
         )

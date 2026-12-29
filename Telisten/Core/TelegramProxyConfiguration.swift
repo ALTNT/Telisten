@@ -81,7 +81,7 @@ struct WiFiProxyRule: Codable, Equatable, Identifiable, Sendable {
 
 struct TelegramProxyConfiguration: Codable, Equatable, Sendable {
     enum Mode: String, Codable, CaseIterable, Sendable {
-        case direct, proxy, automatic, web
+        case direct, proxy, automatic, web, localNetwork
     }
 
     var mode = Mode.direct
@@ -94,7 +94,7 @@ struct TelegramProxyConfiguration: Codable, Equatable, Sendable {
     var isValid: Bool {
         switch mode {
         case .direct: return true
-        case .proxy: return proxy.isValid
+        case .proxy, .localNetwork: return proxy.isValid
         case .web: return webProxy?.isValid == true
         case .automatic:
             let names = wifiRules.map(\.ssid)
@@ -107,13 +107,31 @@ struct TelegramProxyConfiguration: Codable, Equatable, Sendable {
     /// An unreadable SSID never matches a LAN rule; the explicit fallback applies.
     func selectedProxy(isWiFi: Bool, ssid: String?) -> SOCKS5ProxyConfiguration? {
         switch mode {
-        case .direct, .web: return nil
+        case .direct, .web, .localNetwork: return nil
         case .proxy: return proxy.normalized
         case .automatic:
             if isWiFi, let ssid, let rule = wifiRules.first(where: { $0.ssid == ssid }) {
                 return rule.proxy.normalized
             }
             return useProxyForOtherNetworks ? proxy.normalized : nil
+        }
+    }
+}
+
+struct LocalProxyNetworkState {
+    private(set) var activeProxy: SOCKS5ProxyConfiguration?
+    private var failedChecks = 0
+
+    mutating func update(proxy: SOCKS5ProxyConfiguration, available: Bool) {
+        if available {
+            activeProxy = proxy
+            failedChecks = 0
+        } else if activeProxy == proxy {
+            // Keep the current connection through a single transient failure.
+            failedChecks += 1
+            if failedChecks >= 2 { self = LocalProxyNetworkState() }
+        } else {
+            self = LocalProxyNetworkState()
         }
     }
 }
