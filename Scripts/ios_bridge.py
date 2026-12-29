@@ -25,11 +25,38 @@ SERVICE = "_remotepairing._tcp"
 DNS_SD = "/usr/bin/dns-sd"
 
 
+def installations():
+    state = DATA / "installation.json"
+    if not state.exists():
+        return []
+    saved = json.loads(state.read_text())
+    # Read the old single-device record until the next atomic registry update.
+    return saved["devices"] if "devices" in saved else [saved]
+
+
+def select_device(selector):
+    devices = installations()
+    matches = [item for item in devices if selector is None or selector in (item["udid"], item.get("name"))]
+    if len(matches) != 1:
+        raise RuntimeError("Select one registered iPhone by name or UDID. Use --device for bridge commands.")
+    return matches[0]
+
+
+def config_path(udid):
+    # Keep the original phone's existing bridge file intact.
+    path = DATA / ("ios-bridge-" + udid + ".json")
+    if path.exists():
+        return path
+    if CONFIG.exists() and json.loads(CONFIG.read_text())["udid"] == udid:
+        return CONFIG
+    return path
+
+
 def save(record):
     # Keep the phone's Bonjour identity out of the repository and other users' logs.
     with tempfile.NamedTemporaryFile(dir=DATA, delete=False, mode="w") as file:
         json.dump(record, file)
-    os.replace(file.name, CONFIG)
+    os.replace(file.name, config_path(record["udid"]))
 
 
 def lookup(instance, local_only=False):
@@ -43,10 +70,8 @@ def lookup(instance, local_only=False):
                      result.stdout)
 
 
-def capture(instance):
-    state = DATA / "installation.json"
-    if not state.exists():
-        raise RuntimeError("Run renew-ios.py install DEVICE first.")
+def capture(instance, device):
+    udid = device["udid"]
     instance = str(uuid.UUID(instance)).upper()
     match = lookup(instance)
     if (not match or int(match[3]) <= 0 or int(match[3]) == socket.if_nametoindex("lo0")
@@ -55,7 +80,10 @@ def capture(instance):
     txt = match[4].split()
     if "identifier=" + instance not in txt or any("\\" in item or "=" not in item for item in txt):
         raise RuntimeError("Unexpected RemotePairing TXT record.")
-    udid = json.loads(state.read_text())["udid"]
+    for other in installations():
+        path = config_path(other["udid"])
+        if other["udid"] != udid and path.exists() and json.loads(path.read_text())["instance"] == instance:
+            raise RuntimeError("This Bonjour instance belongs to another registered iPhone.")
     save({"instance": instance, "port": int(match[2]), "txt": txt, "udid": udid})
     print("Captured", match[1], "port", match[2], "for device …" + udid[-6:])
     print("Fallback disabled. Run ios_bridge.py enable IP with this phone's Tailscale address.")
@@ -65,7 +93,17 @@ def probe(address, port):
     ip = ipaddress.ip_address(address)
     if ip not in ipaddress.ip_network("100.64.0.0/10") and ip not in ipaddress.ip_network("fd7a:115c:a1e0::/48"):
         raise ValueError("Expected a Tailscale IPv4 or IPv6 address.")
-    # The first connection can time out while Tailscale re-establishes its route.
+    # launchd's PATH omits common Tailscale installs. Ping is only a warm-up,
+    # the RemotePairing TCP connection below is the actual reachability test.
+    for cli in ("/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale",
+                "/Applications/Tailscale.app/Contents/MacOS/tailscale"):
+        if os.access(cli, os.X_OK):
+            try:
+                subprocess.run([cli, "ping", "--c", "2", "--timeout", "2s", str(ip)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            break
     for attempt in range(2):
         try:
             with socket.create_connection((str(ip), port), timeout=5):
@@ -196,13 +234,19 @@ def main():
     commands.add_parser("capture").add_argument("instance", help="RemotePairing UUID on the local Wi-Fi")
     commands.add_parser("enable").add_argument("address", help="iPhone Tailscale IP")
     commands.add_parser("disable")
+    for command in commands.choices.values():
+        command.add_argument("--device", help="registered iPhone name or UDID")
     args = parser.parse_args()
+    device = select_device(args.device)
     if args.action == "capture":
-        capture(args.instance)
+        capture(args.instance, device)
         return
-    if not CONFIG.exists():
+    path = config_path(device["udid"])
+    if not path.exists():
         raise RuntimeError("Run ios_bridge.py capture INSTANCE first.")
-    record = json.loads(CONFIG.read_text())
+    record = json.loads(path.read_text())
+    if record["udid"] != device["udid"]:
+        raise RuntimeError("Bridge device mismatch.")
     if args.action == "disable":
         record.pop("address", None)
         save(record)

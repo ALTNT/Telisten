@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Build, install and periodically renew Telisten for one paired iPhone."""
+"""Build, install and periodically renew Telisten for paired iPhones."""
 
 import argparse
 import contextlib
@@ -22,7 +22,6 @@ HOME = pathlib.Path.home()
 LABEL = "com.telisten.player.personal-renewal"
 DATA = HOME / "Library/Application Support/Telisten/Personal"
 STATE = DATA / "installation.json"
-LAST_CHECK = DATA / "last-check.json"
 AGENT = HOME / "Library/LaunchAgents" / (LABEL + ".plist")
 LAUNCHER = ROOT / "Scripts/Telisten iOS Renewal"
 DOMAIN = "gui/" + str(os.getuid())
@@ -47,23 +46,33 @@ def notify(message):
     return True
 
 
-def report(result, message):
+def label(device):
+    return device.get("name") or "…" + device["udid"][-6:]
+
+
+def check_path(device):
+    return DATA / ("last-check-" + device["udid"] + ".json")
+
+
+def report(device, result, message):
+    path = check_path(device)
+    message = label(device) + " · " + message
     # Keep hourly checks quiet and remind at most once per 12 hours for the same failure.
     now = time.time()
     record = {"time": now, "result": result, "message": message}
     try:
-        if result == "failed" and LAST_CHECK.exists():
+        if result == "failed" and path.exists():
             try:
-                previous = json.loads(LAST_CHECK.read_text())
+                previous = json.loads(path.read_text())
             except ValueError:
                 previous = {}
             if previous.get("message") == message and now - previous.get("notified", 0) < 12 * 3600:
                 record["notified"] = previous["notified"]
         if result != "idle" and "notified" not in record and notify(message):
             record["notified"] = now
-        temporary = LAST_CHECK.with_suffix(".tmp")
+        temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(record, ensure_ascii=False))
-        temporary.replace(LAST_CHECK)
+        temporary.replace(path)
     except OSError as error:
         print("Cannot record renewal status:", error, file=sys.stderr)
 
@@ -104,7 +113,7 @@ def device_info(*args, timeout=20):
         return response.get("result", {})
 
 
-def find_device(selector):
+def paired_device(selector):
     matches = []
     for device in device_info("list", "devices")["devices"]:
         hardware = device["hardwareProperties"]
@@ -114,10 +123,17 @@ def find_device(selector):
         name = device["deviceProperties"].get("name")
         udid = hardware.get("udid")
         if udid and selector in (name, udid):
-            matches.append((udid, device["identifier"]))
-    if len(matches) != 1:
-        raise RuntimeError("Expected one paired iPhone. Check Xcode > Devices and Simulators or use its UDID.")
+            matches.append((udid, device["identifier"], name))
+    # An ambiguous name must not trigger bridge fallback to one of the phones.
+    if len(matches) > 1:
+        raise ValueError("Multiple paired iPhones match. Use the full UDID.")
+    if not matches:
+        raise RuntimeError("No matching paired iPhone. Check Xcode > Devices and Simulators or use its UDID.")
     return matches[0]
+
+
+def find_device(selector):
+    return paired_device(selector)[:2]
 
 
 @contextlib.contextmanager
@@ -142,12 +158,19 @@ def connected_device(selector, previous=None):
         try:
             device = connect()
         except (RuntimeError, subprocess.TimeoutExpired):
-            if not ios_bridge.CONFIG.exists():
+            if not expected:
+                matches = [item for item in ios_bridge.installations()
+                           if selector in (item["udid"], item.get("name"))]
+                if len(matches) != 1:
+                    raise
+                expected = matches[0]["udid"]
+            path = ios_bridge.config_path(expected)
+            if not path.exists():
                 raise
-            record = json.loads(ios_bridge.CONFIG.read_text())
-            if not record.get("address") or (expected and record["udid"] != expected):
+            record = json.loads(path.read_text())
+            if not record.get("address") or record["udid"] != expected:
                 raise
-            expected = record["udid"]
+            selector = expected
             # A manual check can overlap the hourly job. Only one process may publish the proxy.
             lock = stack.enter_context(ios_bridge.CONFIG.with_suffix(".lock").open("a"))
             try:
@@ -209,45 +232,95 @@ def verify(app, udid):
     return {"udid": udid, "team": team, "expires": expires}
 
 
-def installation():
-    if not STATE.exists():
+def registered_devices():
+    devices = ios_bridge.installations()
+    if not devices:
         raise RuntimeError("No recorded install. Run install DEVICE once before enabling renewal.")
-    return json.loads(STATE.read_text())
+    return devices
 
 
-def install(selector=None):
-    previous = installation() if selector is None else None
-    if previous and previous["expires"] - time.time() > WINDOW:
+def save_devices(devices):
+    # All registry writes are serialized by install.lock, including manual installs.
+    legacy = DATA / "last-check.json"
+    if STATE.exists() and legacy.exists():
+        old = json.loads(STATE.read_text())
+        if "udid" in old and not check_path(old).exists():
+            check_path(old).write_bytes(legacy.read_bytes())
+    temporary = STATE.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"devices": devices}, ensure_ascii=False))
+    temporary.replace(STATE)
+
+
+def track(selector):
+    devices = registered_devices()
+    udid, _, name = paired_device(selector)
+    for device in devices:
+        if device["udid"] == udid:
+            device["name"] = name
+            break
+    else:
+        teams = {item["team"] for item in devices}
+        if len(teams) != 1:
+            raise RuntimeError("Multiple signing teams. Use install DEVICE to register this phone.")
+        # Xcode's installed apps list does not provide the embedded profile expiry.
+        devices.append({"udid": udid, "name": name, "team": teams.pop(), "expires": None})
+    save_devices(devices)
+    print("Tracking", name, "…" + udid[-6:])
+
+
+def renew_all():
+    failures = []
+    # An existing job can outlive the last untrack command.
+    devices = ios_bridge.installations()
+    if not devices:
+        print("No tracked devices. Run install DEVICE to register an iPhone.")
+        return
+    for previous in devices:
+        print("Checking", label(previous), flush=True)
+        try:
+            install(previous=previous)
+        except Exception as error:
+            report(previous, "failed", failure_message(error))
+            failures.append(f"{label(previous)}: {error}")
+    if failures:
+        raise RuntimeError("\n".join(failures))
+
+
+def install(selector=None, previous=None):
+    if previous and previous["expires"] is not None and previous["expires"] - time.time() > WINDOW:
         print("Not due. Expires", date(previous["expires"]))
-        report("idle", "未到续签时间，已跳过。")
+        report(previous, "idle", "未到续签时间，已跳过。")
         return
     with connected_device(previous["udid"] if previous else selector, previous) as (udid, identifier, info):
         if previous and not any(app.get("bundleIdentifier") == BUNDLE for app in info["apps"]):
             raise RuntimeError("Telisten is not installed. Skipping automatic installation.")
-        install_connected(udid, identifier, previous)
+        name = previous.get("name") if previous else paired_device(udid)[2]
+        install_connected(udid, identifier, previous, name)
 
 
-def install_connected(udid, identifier, previous):
+def install_connected(udid, identifier, previous, name):
     app = build(udid, previous["team"] if previous else None)
     current = verify(app, udid)
     if previous:
         if current["team"] != previous["team"]:
             raise RuntimeError("Signing team changed. Skipping automatic installation.")
-        if current["expires"] <= previous["expires"]:
+        if previous["expires"] is not None and current["expires"] <= previous["expires"]:
             raise RuntimeError("Xcode reused the old profile. No installation. Will retry on the next check.")
     device_info("device", "install", "app", "--device", identifier, str(app), timeout=180)
     # Advance the renewal clock only after devicectl confirms a successful install.
-    temporary = STATE.with_suffix(".tmp")
-    temporary.write_text(json.dumps(current))
-    temporary.replace(STATE)
+    current["name"] = name
+    devices = ios_bridge.installations()
+    devices = [item for item in devices if item["udid"] != udid]
+    save_devices(devices + [current])
     print("Installed Telisten Personal. Profile expires", date(current["expires"]))
     if previous:
         expiry = datetime.datetime.fromtimestamp(current["expires"]).strftime("%Y-%m-%d %H:%M")
-        report("success", f"续签成功，已覆盖安装。新签名有效期至 {expiry}。")
+        action = "首次同步成功" if previous["expires"] is None else "续签成功"
+        report(current, "success", f"{action}，已覆盖安装。新签名有效期至 {expiry}。")
 
 
 def enable():
-    installation()
+    registered_devices()
     if not os.access(LAUNCHER, os.X_OK):
         raise RuntimeError(f"Missing or non-executable launcher: {LAUNCHER}")
     AGENT.parent.mkdir(parents=True, exist_ok=True)
@@ -281,7 +354,7 @@ def loaded():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("install", "check"):
+    for action in ("install", "check", "track", "untrack"):
         commands.add_parser(action).add_argument("device", help="paired iPhone name or UDID")
     for action in ("renew", "enable", "disable", "status", "test-notification"):
         commands.add_parser(action)
@@ -297,15 +370,19 @@ def main():
         return
     if args.action == "status":
         print("Hourly job:", "loaded" if loaded() else "not loaded")
-        if STATE.exists():
-            saved = installation()
-            print("Device …" + saved["udid"][-6:], "Team:", saved["team"],
-                  "Last installed profile expires:", date(saved["expires"]))
-        else:
+        devices = ios_bridge.installations()
+        if not devices:
             print("No install recorded.")
-        if LAST_CHECK.exists():
-            last = json.loads(LAST_CHECK.read_text())
-            print("Last renewal check:", date(last["time"]), last["message"])
+        for saved in devices:
+            expiry = date(saved["expires"]) if saved["expires"] is not None else "pending first sync"
+            print("Device", saved.get("name") or "", "…" + saved["udid"][-6:], "Team:", saved["team"],
+                  "Last installed profile expires:", expiry)
+            path = ios_bridge.config_path(saved["udid"])
+            print("Tailscale:", "enabled" if path.exists() and json.loads(path.read_text()).get("address") else "off")
+            path = check_path(saved)
+            if path.exists():
+                last = json.loads(path.read_text())
+                print("Last renewal check:", date(last["time"]), last["message"])
         print("Log:", DATA / "renew.log")
         return
     if args.action == "disable":
@@ -321,12 +398,16 @@ def main():
     print(date(time.time()), args.action, flush=True)
     with (DATA / "install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            install(args.device if args.action == "install" else None)
-        except Exception as error:
-            if args.action == "renew":
-                report("failed", failure_message(error))
-            raise
+        if args.action == "track":
+            track(args.device)
+        elif args.action == "untrack":
+            device = ios_bridge.select_device(args.device)
+            save_devices([item for item in registered_devices() if item["udid"] != device["udid"]])
+            print("Stopped tracking", label(device), "App and bridge configuration retained.")
+        elif args.action == "renew":
+            renew_all()
+        else:
+            install(args.device)
 
 
 if __name__ == "__main__":

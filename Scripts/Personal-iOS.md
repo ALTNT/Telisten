@@ -30,10 +30,10 @@ Personal 与 Debug 使用同一团队时覆盖同一个 App，共用本机数据
 ./Scripts/renew-ios.py status
 ```
 
-- `install` 会立即编译并覆盖安装 Personal 版。首次成功安装后，它会在 Mac 上记录这台设备的 UDID、签名团队和包内描述文件的实际到期时间。即使已经用 ⌘R 装过，也需要执行一次。脚本一次管理一台手机，重新执行 `install` 会更新记录和续签目标。
+- `install` 会立即编译并覆盖安装 Personal 版。首次成功安装后，它会在 Mac 上记录这台设备的 UDID、签名团队和包内描述文件的实际到期时间。第一台手机需要执行一次。后续安装其他手机会追加记录，同一 UDID 只更新自己的记录。
 - `enable` 注册当前 macOS 用户的 LaunchAgent，在加载时和此后约每小时检查一次。Mac 需要处于用户已登录且唤醒的状态。无需一直打开 Xcode。睡眠可能推迟检查。
-- 剩余时间超过 48 小时时直接退出。进入续签窗口后，通过 Xcode 查找原设备，支持 USB 和 Wi-Fi。仅当设备可达、目标 App 仍在时才尝试构建。手机离线、安装被锁屏阻止、签名失败或新描述文件未延长有效期时，不更新成功记录，下次检查再试。
-- 脚本使用 `xcodebuild -allowProvisioningUpdates` 和 Xcode 已登录的账户管理签名。只有签名团队、设备和应用标识匹配且新有效期更晚，才会自动覆盖安装。安装可能打断播放，不会自动启动 App。
+- 已记录到期时间的设备剩余时间超过 48 小时时跳过该设备。进入续签窗口后，通过 Xcode 查找原设备，支持 USB 和 Wi-Fi。仅当设备可达、目标 App 仍在时才尝试构建。手机离线、安装被锁屏阻止、签名失败或新描述文件未延长有效期时，不更新成功记录，下次检查再试。
+- 脚本使用 `xcodebuild -allowProvisioningUpdates` 和 Xcode 已登录的账户管理签名。已有到期记录时，只有签名团队、设备和应用标识匹配且新有效期更晚，才会自动覆盖安装。安装可能打断播放，不会自动启动 App。
 - **每次构建使用此工作目录的当前源码，包括未提交的改动。** 长期开发时建议使用独立的稳定工作副本，或开发期间暂停任务。在 Xcode 手动覆盖安装后，脚本记录不会自动更新，可再次运行 `install` 对齐。切换目录前先 `disable`，在新目录重新安装并启用。
 
 ## 校园网可选设置 · 通过 Tailscale 连接已配对的 iPhone
@@ -44,18 +44,35 @@ Personal 与 Debug 使用同一团队时覆盖同一个 App，共用本机数据
 dns-sd -B _remotepairing._tcp local.
 ```
 
+同一 UUID 在不同接口出现多次只算一个实例。用以下命令查看每个实例的主机名，例如 `AL12.local.`。广播 UUID 可能变化，请以本次解析结果为准。
+
+```sh
+dns-sd -t 3 -L "替换为本次看到的UUID" _remotepairing._tcp local.
+```
+
 将下面的 UUID 和地址替换为同一台 iPhone 的实际值。核对 `capture` 输出的主机名和设备编号末六位。重新采集会关闭原回退配置，需再次执行 `enable`。
 
 ```sh
-./Scripts/ios_bridge.py capture "替换为手机的UUID"
-./Scripts/ios_bridge.py enable "替换为手机的Tailscale地址"
+./Scripts/ios_bridge.py capture "替换为手机的UUID" --device AL14
+./Scripts/ios_bridge.py enable "替换为手机的Tailscale地址" --device AL14
 ```
 
 切到校园网后执行 `./Scripts/renew-ios.py check AL14`。先看到 `Trying Tailscale`，最后看到 `iPhone reachable`，才说明此次通过回退流程读到了锁屏状态。只有后一句表示直连已经成功。此检查不会安装应用。
 
-- `check`、`install` 和到期前 48 小时内的 `renew` 都优先直连。已启用的后台任务无需重新注册。用 `./Scripts/ios_bridge.py disable` 关闭回退，保留普通自动续签。
-- 桥接配置保存在 `~/Library/Application Support/Telisten/Personal/ios-bridge.json`。脚本在 Mac 回环接口上临时发布 Bonjour 记录，通过系统自带的 `lsof` 核对连接来自 `remotepairingd`，再将配对和隧道 TCP 连接转发到手机。命令结束时退出桥接，无需常驻。
+- `check`、`install` 和`renew` 都优先直连。启用桥接和回退连接时，脚本会尝试通过 `tailscale ping` 预热，最多等待 6 秒。即使预热失败或没有安装命令行工具，也会继续测试手机的配对端口。已启用的后台任务无需重新注册。用 `./Scripts/ios_bridge.py disable --device AL14` 关闭回退，保留普通自动续签。
+- 每台设备单独采集，给 AL12 配置时将上述 AL14 换成 AL12，并使用 AL12 自己的 UUID 和地址。多设备时必须指定 `--device`。旧版桥接文件保留，新文件按 UDID 分开存放。脚本在 Mac 回环接口上临时发布 Bonjour 记录，通过系统自带的 `lsof` 核对连接来自 `remotepairingd`，再将配对和隧道 TCP 连接转发到手机。命令结束时退出桥接，无需常驻。
 - 这是实验性功能。脚本根据 macOS 的 `remotepairingd` 日志和手机连续分配端口的行为重试。系统日志不可读、系统升级后格式变化、端口跳变或手机休眠都可能导致失败。出现 `RemotePairing TCP ... unreachable` 时，先检查两端 Tailscale、访问规则和手机 Wi-Fi。手机重启或重新配对后，如服务端口或身份变化，请在同一局域网重新采集并启用。
+
+**同时管理 AL14 和 AL12**。如果 AL12 已经用 Xcode 安装，并且和 AL14 使用同一签名团队，可根据已有配对记录登记，登记时允许离线。
+
+```sh
+./Scripts/renew-ios.py track AL12
+./Scripts/renew-ios.py status
+```
+
+- `pending first sync` 表示还没有这台手机的到期记录。下次检查会尝试连接，确认手机仍有 Telisten 后构建、校验并覆盖安装一次，无需等到 48 小时窗口。首次同步可能中断播放，也无法比较旧签名期限。之后按每台设备的实际到期时间检查。重复登记不会重置期限。
+- 一个后台任务依次检查所有设备，失败会单独记录并继续检查下一台。任一失败时整轮返回非零退出码。通知按设备分别限频。已开启自动续签时无需重新启用。
+- 仅停止管理 AL12 可运行 `./Scripts/renew-ios.py untrack AL12`，这会移除该机的续签记录，保留手机应用和桥接配置。`disable` 会暂停所有手机。设备同名时使用完整 UDID。
 
 ## 后台名称和通知
 
