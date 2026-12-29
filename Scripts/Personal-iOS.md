@@ -36,6 +36,27 @@ Personal 与 Debug 使用同一团队时覆盖同一个 App，共用本机数据
 - 脚本使用 `xcodebuild -allowProvisioningUpdates` 和 Xcode 已登录的账户管理签名。只有签名团队、设备和应用标识匹配且新有效期更晚，才会自动覆盖安装。安装可能打断播放，不会自动启动 App。
 - **每次构建使用此工作目录的当前源码，包括未提交的改动。** 长期开发时建议使用独立的稳定工作副本，或开发期间暂停任务。在 Xcode 手动覆盖安装后，脚本记录不会自动更新，可再次运行 `install` 对齐。切换目录前先 `disable`，在新目录重新安装并启用。
 
+## 校园网可选设置 · 通过 Tailscale 连接已配对的 iPhone
+
+先完成上面的首次安装。Mac 和 iPhone 都要连接 Tailscale，手机保持 Wi-Fi 在线。首次采集时两台设备需处在能互相发现的局域网。拔掉 USB，解锁手机，运行以下命令，记下目标手机对应的 `Add` 行最后一列 UUID，按 Ctrl+C 退出。
+
+```sh
+dns-sd -B _remotepairing._tcp local.
+```
+
+将下面的 UUID 和地址替换为同一台 iPhone 的实际值。核对 `capture` 输出的主机名和设备编号末六位。重新采集会关闭原回退配置，需再次执行 `enable`。
+
+```sh
+./Scripts/ios_bridge.py capture "替换为手机的UUID"
+./Scripts/ios_bridge.py enable "替换为手机的Tailscale地址"
+```
+
+切到校园网后执行 `./Scripts/renew-ios.py check AL14`。先看到 `Trying Tailscale`，最后看到 `iPhone reachable`，才说明此次通过回退流程读到了锁屏状态。只有后一句表示直连已经成功。此检查不会安装应用。
+
+- `check`、`install` 和到期前 48 小时内的 `renew` 都优先直连。已启用的后台任务无需重新注册。用 `./Scripts/ios_bridge.py disable` 关闭回退，保留普通自动续签。
+- 桥接配置保存在 `~/Library/Application Support/Telisten/Personal/ios-bridge.json`。脚本在 Mac 回环接口上临时发布 Bonjour 记录，通过系统自带的 `lsof` 核对连接来自 `remotepairingd`，再将配对和隧道 TCP 连接转发到手机。命令结束时退出桥接，无需常驻。
+- 这是实验性功能。脚本根据 macOS 的 `remotepairingd` 日志和手机连续分配端口的行为重试。系统日志不可读、系统升级后格式变化、端口跳变或手机休眠都可能导致失败。出现 `RemotePairing TCP ... unreachable` 时，先检查两端 Tailscale、访问规则和手机 Wi-Fi。手机重启或重新配对后，如服务端口或身份变化，请在同一局域网重新采集并启用。
+
 ## 后台名称和通知
 
 在“系统设置 → 通用 → 登录项”的后台项目中查找 **Telisten iOS Renewal**。这是本项目的本地脚本，系统可能仍标注“来自身份不明的开发者”。旧版若显示为 `python3`，在项目根目录依次执行 `./Scripts/renew-ios.py disable` 和 `./Scripts/renew-ios.py enable` 即可更新入口，无需重新安装手机 App。

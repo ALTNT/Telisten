@@ -2,6 +2,7 @@
 """Build, install and periodically renew Telisten for one paired iPhone."""
 
 import argparse
+import contextlib
 import datetime
 import fcntl
 import json
@@ -12,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import ios_bridge
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -117,6 +120,57 @@ def find_device(selector):
     return matches[0]
 
 
+@contextlib.contextmanager
+def connected_device(selector, previous=None):
+    expected = previous["udid"] if previous else None
+
+    def connect():
+        nonlocal expected
+        udid, identifier = find_device(selector)
+        if expected and udid != expected:
+            raise ValueError("The paired device does not match the expected iPhone.")
+        # Keep the same target if discovery succeeds but the reachability check fails.
+        expected = udid
+        # A remembered pairing alone doesn't imply that the iPhone is reachable.
+        if previous:
+            info = device_info("device", "info", "apps", "--device", identifier, "--bundle-id", BUNDLE)
+        else:
+            info = device_info("device", "info", "lockState", "--device", identifier)
+        return udid, identifier, info
+
+    with contextlib.ExitStack() as stack:
+        try:
+            device = connect()
+        except (RuntimeError, subprocess.TimeoutExpired):
+            if not ios_bridge.CONFIG.exists():
+                raise
+            record = json.loads(ios_bridge.CONFIG.read_text())
+            if not record.get("address") or (expected and record["udid"] != expected):
+                raise
+            expected = record["udid"]
+            # A manual check can overlap the hourly job. Only one process may publish the proxy.
+            lock = stack.enter_context(ios_bridge.CONFIG.with_suffix(".lock").open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError("Another Tailscale bridge is active. Try again later.") from error
+            print("Direct connection failed. Trying Tailscale…", flush=True)
+            retry = stack.enter_context(ios_bridge.bridge(record))
+            # CoreDevice updates its device list asynchronously after Bonjour registration.
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    device = connect()
+                    break
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    if time.monotonic() >= deadline:
+                        raise
+                    retry()
+                    time.sleep(2)
+        # Never retry a build or an installation as a connection failure.
+        yield device
+
+
 def build(udid, expected_team):
     # Keep Xcode's default DerivedData and reuse the existing package/build cache.
     command = ["xcodebuild", "-project", "Telisten.xcodeproj", "-scheme", "Telisten-Personal",
@@ -167,16 +221,13 @@ def install(selector=None):
         print("Not due. Expires", date(previous["expires"]))
         report("idle", "未到续签时间，已跳过。")
         return
-    udid, identifier = find_device(previous["udid"] if previous else selector)
-    if previous and udid != previous["udid"]:
-        raise RuntimeError("The paired device changed.")
-    # A remembered pairing alone doesn't imply that the iPhone is reachable.
-    if previous:
-        apps = device_info("device", "info", "apps", "--device", identifier, "--bundle-id", BUNDLE)
-        if not any(app.get("bundleIdentifier") == BUNDLE for app in apps["apps"]):
+    with connected_device(previous["udid"] if previous else selector, previous) as (udid, identifier, info):
+        if previous and not any(app.get("bundleIdentifier") == BUNDLE for app in info["apps"]):
             raise RuntimeError("Telisten is not installed. Skipping automatic installation.")
-    else:
-        device_info("device", "info", "lockState", "--device", identifier)
+        install_connected(udid, identifier, previous)
+
+
+def install_connected(udid, identifier, previous):
     app = build(udid, previous["team"] if previous else None)
     current = verify(app, udid)
     if previous:
@@ -240,8 +291,8 @@ def main():
             raise RuntimeError("Unable to send a test notification.")
         return
     if args.action == "check":
-        _, identifier = find_device(args.device)
-        print(device_info("device", "info", "lockState", "--device", identifier))
+        with connected_device(args.device) as (_, _, info):
+            print(info)
         print("iPhone reachable. No build or install performed.")
         return
     if args.action == "status":
