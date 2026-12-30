@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Build, install and periodically renew Telisten for paired iPhones."""
+"""Build, install and periodically renew Telisten for paired iPhones and the local Mac."""
 
 import argparse
 import contextlib
@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import plistlib
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,8 @@ AGENT = HOME / "Library/LaunchAgents" / (LABEL + ".plist")
 LAUNCHER = ROOT / "Scripts/Telisten iOS Renewal"
 DOMAIN = "gui/" + str(os.getuid())
 BUNDLE = "com.telisten.player"
+MAC_APP = pathlib.Path("/Applications/Telisten.app")
+MAC = {"udid": "local-mac", "name": "macOS"}
 WINDOW = 48 * 3600
 
 
@@ -36,7 +39,7 @@ def date(value):
 def notify(message):
     # Pass text as an argument, never as executable AppleScript.
     script = '''on run argv
-        display notification (item 1 of argv) with title "Telisten · iOS 自动续签"
+        display notification (item 1 of argv) with title "Telisten · 自动续签"
     end run'''
     try:
         subprocess.run(["/usr/bin/osascript", "-e", script, message], check=True, timeout=10)
@@ -268,13 +271,102 @@ def track(selector):
     print("Tracking", name, "…" + udid[-6:])
 
 
+def mac_expiry(app):
+    contents = app / "Contents"
+    info = plistlib.loads((contents / "Info.plist").read_bytes())
+    if app.is_symlink() or info["CFBundleIdentifier"] != BUNDLE:
+        raise RuntimeError("Unexpected macOS application.")
+    profile = plistlib.loads(run("security", "cms", "-D", "-i", str(contents / "embedded.provisionprofile")))
+    if not profile.get("LocalProvision") or "OSX" not in profile["Platform"]:
+        raise RuntimeError("Expected a macOS Personal Team profile.")
+    return profile["ExpirationDate"].replace(tzinfo=datetime.timezone.utc).timestamp()
+
+
+def mac_running():
+    result = subprocess.run(["/usr/bin/pgrep", "-x", "Telisten"], stdout=subprocess.DEVNULL)
+    if result.returncode not in (0, 1):
+        raise RuntimeError("Cannot check if Telisten is running.")
+    return result.returncode == 0
+
+
+def refresh_mac_profiles():
+    # launchd does not normally include Homebrew's cmake in PATH.
+    env = os.environ.copy()
+    env["PATH"] = env.get("PATH", os.defpath) + ":/opt/homebrew/bin:/usr/local/bin"
+    env.update(TELISTEN_MAC_SKIP_DMG="YES", TELISTEN_CODE_SIGNING_ALLOWED="YES",
+               TELISTEN_ALLOW_PROVISIONING_UPDATES="YES", TELISTEN_MAC_BUILD_LOG=str(DATA / "mac-build.log"))
+    print("Requesting a macOS profile through Xcode…", flush=True)
+    # Do not put expanded Xcode settings in renew.log.
+    with (DATA / "mac-refresh.log").open("wb") as log:
+        result = subprocess.run([str(ROOT / "Scripts/build-macos-dmg.sh")], cwd=ROOT, env=env,
+                                stdout=log, stderr=subprocess.STDOUT, timeout=3600)
+    if result.returncode:
+        raise RuntimeError("Xcode macOS build failed. See mac-refresh.log.")
+
+
+def renew_mac():
+    expires = mac_expiry(MAC_APP)
+    if expires - time.time() > WINDOW:
+        print("macOS not due. Expires", date(expires))
+        report(MAC, "idle", "未到续签时间，已跳过。")
+        return
+    if mac_running():
+        report(MAC, "failed", "请退出 Mac 上的 Telisten，下一次检查时会重试续签。")
+        return
+    original = MAC_APP.stat()
+    run("codesign", "--verify", "--deep", "--strict", str(MAC_APP))
+    # Reuse the manual re-signing script without invoking its CLI or installing a source build.
+    signer = runpy.run_path(str(ROOT / "Scripts/resign-macos-app.py"))
+    hardware = json.loads(run("system_profiler", "SPHardwareDataType", "-json"))
+    device = hardware["SPHardwareDataType"][0]["provisioning_UDID"]
+    if not device:
+        raise RuntimeError("Missing Mac provisioning UDID.")
+    for attempt in range(2):
+        try:
+            raw, identities = signer["signing_inputs"](MAC_APP)
+        except SystemExit as error:
+            raise RuntimeError(str(error)) from error
+        entitlements = plistlib.loads(raw)
+        team = entitlements["com.apple.developer.team-identifier"]
+        if entitlements["com.apple.application-identifier"] != team + "." + BUNDLE:
+            raise RuntimeError("Unexpected macOS signing team or app identifier.")
+        candidate = signer["matching_profile"](entitlements, identities, device)
+        if candidate and candidate[0].timestamp() > expires:
+            break
+        if attempt:
+            raise RuntimeError("Xcode reused the old profile or no matching Mac profile was found.")
+        refresh_mac_profiles()
+
+    # Sign on the destination volume so no copy is needed after the final checks.
+    with tempfile.TemporaryDirectory(prefix=".Telisten-renew.", dir=MAC_APP.parent) as work:
+        app = pathlib.Path(work) / MAC_APP.name
+        signer["sign_copy"](MAC_APP, app, raw, candidate[1], candidate[2])
+        new_expiry = mac_expiry(app)
+        signed = plistlib.loads(run("codesign", "-d", "--entitlements", "-", "--xml", str(app)))
+        if new_expiry != candidate[0].timestamp() or signed != entitlements:
+            raise RuntimeError("Unexpected macOS profile or entitlements after re-signing.")
+        # Reading the bundle can change its access time. Check identity and modification time only.
+        if mac_expiry(MAC_APP) != expires or mac_running():
+            raise RuntimeError("Telisten started or changed during renewal. Will retry.")
+        current = MAC_APP.stat()
+        if not os.path.samestat(original, current) or original.st_mtime_ns != current.st_mtime_ns:
+            raise RuntimeError("Telisten started or changed during renewal. Will retry.")
+        signer["swap_app"](app, MAC_APP)
+    print("macOS renewed. Expires", date(new_expiry))
+    report(MAC, "success", "续签成功，新签名有效期至 " + date(new_expiry))
+
+
 def renew_all():
     failures = []
-    # An existing job can outlive the last untrack command.
+    if MAC_APP.exists():
+        try:
+            renew_mac()
+        except Exception as error:
+            report(MAC, "failed", failure_message(error))
+            failures.append(f"macOS: {error}")
     devices = ios_bridge.installations()
-    if not devices:
+    if not devices and not MAC_APP.exists():
         print("No tracked devices. Run install DEVICE to register an iPhone.")
-        return
     for previous in devices:
         print("Checking", label(previous), flush=True)
         try:
@@ -320,7 +412,10 @@ def install_connected(udid, identifier, previous, name):
 
 
 def enable():
-    registered_devices()
+    if not ios_bridge.installations():
+        if not MAC_APP.exists():
+            raise RuntimeError("No recorded iPhone install or local Telisten.app.")
+        mac_expiry(MAC_APP)
     if not os.access(LAUNCHER, os.X_OK):
         raise RuntimeError(f"Missing or non-executable launcher: {LAUNCHER}")
     AGENT.parent.mkdir(parents=True, exist_ok=True)
@@ -371,7 +466,15 @@ def main():
     if args.action == "status":
         print("Hourly job:", "loaded" if loaded() else "not loaded")
         devices = ios_bridge.installations()
-        if not devices:
+        if MAC_APP.exists():
+            try:
+                print("macOS:", MAC_APP, "Profile expires:", date(mac_expiry(MAC_APP)))
+            except (OSError, RuntimeError, ValueError, KeyError, plistlib.InvalidFileException, subprocess.TimeoutExpired) as error:
+                print("macOS profile unavailable:", error)
+            if check_path(MAC).exists():
+                last = json.loads(check_path(MAC).read_text())
+                print("Last renewal check:", date(last["time"]), last["message"])
+        elif not devices:
             print("No install recorded.")
         for saved in devices:
             expiry = date(saved["expires"]) if saved["expires"] is not None else "pending first sync"

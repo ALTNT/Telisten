@@ -121,9 +121,16 @@ if grep -q "built for newer 'macOS' version" "$build_log"; then
   exit 1
 fi
 
+# Renewal only needs Xcode to refresh its local signing profiles.
+if [ "${TELISTEN_MAC_SKIP_DMG:-NO}" = 'YES' ]; then
+  exit 0
+fi
+
 rm -rf "$dmg_work_dir"
 mkdir -p "$dmg_work_dir/Stage"
 ditto "$app" "$dmg_work_dir/Stage/Telisten.app"
+# Let users drag the app into the Mac's Applications folder from the mounted DMG.
+ln -s /Applications "$dmg_work_dir/Stage/Applications"
 hdiutil create -quiet -volname Telisten -srcfolder "$dmg_work_dir/Stage" -format UDZO "$dmg_work_dir/Telisten-macOS-13.0.dmg"
 hdiutil verify -quiet "$dmg_work_dir/Telisten-macOS-13.0.dmg"
 mv -f "$dmg_work_dir/Telisten-macOS-13.0.dmg" "$dmg"
