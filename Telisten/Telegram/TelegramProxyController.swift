@@ -23,9 +23,21 @@ final class TelegramProxyController: NSObject, ObservableObject {
     private var refreshRevision = 0
     private var lastProxyDiagnostic: String?
     private var wifiNetworkState = WiFiProxyNetworkState()
-    private var localInterface: NWInterface.InterfaceType?
+    private var localInterface: NWInterface.InterfaceType? {
+        // The path callback can still be queued when the app resumes.
+        let path = monitor.currentPath
+        if path.usesInterfaceType(.wifi) { return .wifi }
+        if path.usesInterfaceType(.wiredEthernet) { return .wiredEthernet }
+        // A VPN can hide the underlying Wi-Fi interface on the default path.
+        if path.usesInterfaceType(.other), !path.usesInterfaceType(.cellular),
+           path.availableInterfaces.contains(where: { $0.type == .wifi }) {
+            return .wifi
+        }
+        return nil
+    }
     private var localNetworkState = LocalProxyNetworkState()
     private var localProbe: TelegramProxyTCPProbe?
+    private var localCheckTask: Task<Void, Never>?
     private var pollingTask: Task<Void, Never>?
     #if os(iOS)
     private let locationManager = CLLocationManager()
@@ -49,14 +61,9 @@ final class TelegramProxyController: NSObject, ObservableObject {
         started = true
         monitor.pathUpdateHandler = { [weak self] path in
             let wifi = path.usesInterfaceType(.wifi)
-            let wired = path.usesInterfaceType(.wiredEthernet)
-            // A VPN can hide the underlying Wi-Fi interface on the default path.
-            let wifiBehindVPN = path.usesInterfaceType(.other)
-                && path.availableInterfaces.contains { $0.type == .wifi }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isWiFi = wifi
-                self.localInterface = wifi || wifiBehindVPN ? .wifi : (wired ? .wiredEthernet : nil)
                 if !wifi {
                     _ = self.wifiNetworkState.update(isWiFi: false, ssid: nil, canReadSSID: true)
                 }
@@ -70,7 +77,7 @@ final class TelegramProxyController: NSObject, ObservableObject {
                 try? await Task.sleep(for: .seconds(15))
                 guard !Task.isCancelled, let self else { return }
                 if self.configuration.mode == .automatic || self.configuration.mode == .localNetwork {
-                    await self.refresh()
+                    await self.refresh(retryLocalProxy: false)
                 }
             }
         }
@@ -171,8 +178,16 @@ final class TelegramProxyController: NSObject, ObservableObject {
     #endif
 
     func refresh() async {
+        await refresh(retryLocalProxy: true)
+    }
+
+    private func refresh(retryLocalProxy: Bool) async {
+        // A periodic poll must not cancel a foreground check or its pending retry.
+        if !retryLocalProxy, localCheckTask != nil { return }
         refreshRevision += 1
         let revision = refreshRevision
+        localCheckTask?.cancel()
+        localCheckTask = nil
         localProbe?.cancel()
         localProbe = nil
         if configuration.mode == .localNetwork {
@@ -180,15 +195,26 @@ final class TelegramProxyController: NSObject, ObservableObject {
             wifiDetectionMessage = nil
             wifiNetworkState = WiFiProxyNetworkState()
             let proxy = configuration.proxy.normalized
-            if let localInterface, let probe = try? TelegramProxyTCPProbe(proxy: proxy, localInterface: localInterface) {
-                localProbe = probe
-                let available = (try? await probe.run()) != nil
-                // A path or settings change can supersede a pending handshake.
-                guard revision == refreshRevision else { return }
-                localProbe = nil
-                localNetworkState.update(proxy: proxy, available: available)
-            } else {
+            let localInterface = self.localInterface
+            if localInterface == nil || localNetworkState.activeProxy != proxy {
                 localNetworkState = LocalProxyNetworkState()
+            }
+            // Startup and foreground recovery can use system routing while the LAN is checked.
+            localCheckTask = Task { [weak self] in
+                defer {
+                    if !Task.isCancelled { self?.localCheckTask = nil }
+                }
+                if let localInterface {
+                    await self?.checkLocalProxy(proxy, interface: localInterface, revision: revision)
+                }
+                // Wi-Fi or the proxy may still be waking up. Retry once without
+                // delaying system routing or doubling the regular polling rate.
+                guard retryLocalProxy, self?.refreshRevision == revision,
+                      self?.localNetworkState.activeProxy == nil else { return }
+                do { try await Task.sleep(for: .seconds(1)) }
+                catch { return }
+                guard let self, self.refreshRevision == revision, let interface = self.localInterface else { return }
+                await self.checkLocalProxy(proxy, interface: interface, revision: revision)
             }
             await applyProxy(localNetworkState.activeProxy, routingSSID: nil, revision: revision)
             return
@@ -238,6 +264,26 @@ final class TelegramProxyController: NSObject, ObservableObject {
         // A VPN can expose a different default path while Wi-Fi is connected.
         let proxy = configuration.selectedProxy(isWiFi: isWiFi || routingSSID != nil, ssid: routingSSID)
         await applyProxy(proxy, routingSSID: routingSSID, revision: revision)
+    }
+
+    private func checkLocalProxy(_ proxy: SOCKS5ProxyConfiguration, interface: NWInterface.InterfaceType, revision: Int) async {
+        guard revision == refreshRevision else { return }
+        let previous = localNetworkState.activeProxy
+        // Confirm a failure on the active proxy immediately instead of waiting for the next poll.
+        let attempts = previous == nil ? 1 : 2
+        for _ in 0..<attempts {
+            guard let probe = try? TelegramProxyTCPProbe(proxy: proxy, localInterface: interface) else { return }
+            localProbe = probe
+            let available = (try? await probe.run()) != nil
+            guard revision == refreshRevision else { return }
+            localProbe = nil
+            localNetworkState.update(proxy: proxy, available: available)
+            if available || localNetworkState.activeProxy == nil { break }
+        }
+        guard previous != localNetworkState.activeProxy else { return }
+        // A late status update from the initial route must not overwrite this switch.
+        refreshRevision += 1
+        await applyProxy(localNetworkState.activeProxy, routingSSID: nil, revision: refreshRevision)
     }
 
     private func applyProxy(_ proxy: SOCKS5ProxyConfiguration?, routingSSID: String?, revision: Int) async {
@@ -334,7 +380,7 @@ private final class TelegramProxyTCPProbe {
             // Manual tests allow time for the permission prompt. Automatic
             // checks retry on the next poll if the prompt is still open.
             timeoutTask = Task { [self] in
-                do { try await Task.sleep(for: .seconds(handshake == nil ? 15 : 4)) }
+                do { try await Task.sleep(for: .seconds(handshake == nil ? 15 : 1)) }
                 catch { return }
                 if self.localNetworkDenied {
                     self.finish(.failure(ProbeError.localNetworkDenied))
