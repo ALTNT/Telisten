@@ -227,6 +227,7 @@ actor TelegramService {
     private var proxyUpdateTask: Task<Void, Swift.Error>?
     private var clientUpdateTask: Task<Void, Never>?
     private let webProxyCarriers = TelegramWebProxyCarriers()
+    private var pendingWebProbes: [UUID: WebProxyConfiguration] = [:]
 
     func setConnectionProxy(_ proxy: SOCKS5ProxyConfiguration?) async throws {
         try await applyConnectionProxy(proxy.map { .socks5($0.normalized) })
@@ -326,10 +327,49 @@ actor TelegramService {
         }
     }
 
+    func isConnectedThrough(_ value: TelegramProxyConfiguration) -> Bool {
+        guard connectionState == "connectionStateReady" else { return false }
+        switch value.mode {
+        case .direct: return connectionProxyIsApplied(nil as SOCKS5ProxyConfiguration?)
+        case .proxy:
+            guard let proxy = value.fixedProxy else { return false }
+            return connectionProxyIsApplied(proxy)
+        case .web:
+            guard let proxy = value.webProxy else { return false }
+            return connectionWebProxyIsApplied(proxy)
+        case .automatic, .localNetwork: return false
+        }
+    }
+
+    func measureProxyLatency(_ value: TelegramProxyConfiguration) async throws -> Double {
+        // TDLib can ping a specific route without changing the enabled proxy.
+        let target: Proxy?
+        let probeID = UUID()
+        defer { pendingWebProbes[probeID] = nil }
+        switch value.mode {
+        case .direct:
+            target = nil
+        case .proxy:
+            guard let proxy = value.fixedProxy else { throw ServiceError.noConnection }
+            target = try ConnectionProxy.socks5(proxy).tdlibProxy()
+        case .web:
+            guard let proxy = value.webProxy else { throw ServiceError.noConnection }
+            target = try ConnectionProxy.web(proxy).tdlibProxy()
+            pendingWebProbes[probeID] = proxy.normalized
+        case .automatic, .localNetwork:
+            throw ServiceError.noConnection
+        }
+        return try await pingTelegram(via: target, timeout: .seconds(10))
+    }
+
     private func pingConnectionProxy(_ proxy: Proxy) async throws -> Double {
+        try await pingTelegram(via: proxy, timeout: .seconds(30))
+    }
+
+    private func pingTelegram(via proxy: Proxy?, timeout: Duration) async throws -> Double {
         let client = try await requireClient()
         // TDLib chooses the latency probe target. Bound the wait for a slow proxy.
-        return try await VideoListRequest<Double>.run(timeout: .seconds(30)) { completion in
+        return try await VideoListRequest<Double>.run(timeout: timeout) { completion in
             try client.pingProxy(proxy: proxy) { result in
                 completion(result.map { $0.seconds })
             }
@@ -2717,9 +2757,17 @@ actor TelegramService {
         guard let client, let update = try? client.decoder.decode(Update.self, from: data) else { return }
         switch update {
         case let .updateWebProxyCarrierOpened(value):
-            guard case let .web(proxy)? = desiredProxy,
-                  value.carrier.origin == "https://\(proxy.server)",
-                  value.carrier.pathPrefix == (proxy.path.isEmpty ? "/" : "/\(proxy.path)/") else {
+            func matches(_ proxy: WebProxyConfiguration) -> Bool {
+                value.carrier.origin == "https://\(proxy.server)"
+                    && value.carrier.pathPrefix == (proxy.path.isEmpty ? "/" : "/\(proxy.path)/")
+            }
+            // Only temporary test carriers may use a saved but inactive WEB endpoint.
+            var allowed = false
+            if case let .web(proxy)? = desiredProxy { allowed = matches(proxy) }
+            if value.carrier.isTemporary, pendingWebProbes.values.contains(where: matches) {
+                allowed = true
+            }
+            guard allowed else {
                 // TDLib may request the previously persisted proxy while its
                 // database opens, before Telisten has applied today's selection.
                 let reason: WebProxyCarrierError = value.carrier.isTemporary

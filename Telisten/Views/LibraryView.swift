@@ -73,6 +73,7 @@ struct LibraryView: View {
     @State private var showSettings = false
     #endif
     @State private var showSettingsAfterPlayerDismissal = false
+    @State private var showProxyPicker = false
     @State private var showDeletePlaylistConfirmation = false
     @State private var isEditingPlaylist = false
     @State private var playlistTitleDraft = ""
@@ -161,6 +162,10 @@ struct LibraryView: View {
                 do { try await Task.sleep(for: .seconds(3)) }
                 catch { return }
                 model.favoritesMessage = nil
+            }
+            .sheet(isPresented: $showProxyPicker) {
+                TelegramProxyPickerView(controller: model.proxyController)
+                    .allowsApplicationTermination()
             }
             .sheet(isPresented: $model.showPlaylistSheet) {
                 if let track = model.playlistTrack {
@@ -460,6 +465,9 @@ struct LibraryView: View {
             #endif
             ToolbarItem(placement: .primaryAction) {
                 HStack {
+                    Button("Telegram proxy", systemImage: "checkmark.shield") {
+                        showProxyPicker = true
+                    }
                     Button("Listen Together", systemImage: "dot.radiowaves.left.and.right") {
                         model.showListenTogetherSheet = true
                     }

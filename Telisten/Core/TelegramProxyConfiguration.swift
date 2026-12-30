@@ -90,11 +90,19 @@ struct TelegramProxyConfiguration: Codable, Equatable, Sendable {
     var wifiRules: [WiFiProxyRule] = []
     // Optional so settings saved by earlier versions still decode.
     var webProxy: WebProxyConfiguration?
+    // Pin a saved Wi-Fi proxy without replacing the default SOCKS5 server.
+    var fixedRuleID: UUID?
+
+    var fixedProxy: SOCKS5ProxyConfiguration? {
+        guard let fixedRuleID else { return proxy }
+        return wifiRules.first { $0.id == fixedRuleID }?.proxy
+    }
 
     var isValid: Bool {
         switch mode {
         case .direct: return true
-        case .proxy, .localNetwork: return proxy.isValid
+        case .proxy: return fixedProxy?.isValid == true
+        case .localNetwork: return proxy.isValid
         case .web: return webProxy?.isValid == true
         case .automatic:
             let names = wifiRules.map(\.ssid)
@@ -108,7 +116,7 @@ struct TelegramProxyConfiguration: Codable, Equatable, Sendable {
     func selectedProxy(isWiFi: Bool, ssid: String?) -> SOCKS5ProxyConfiguration? {
         switch mode {
         case .direct, .web, .localNetwork: return nil
-        case .proxy: return proxy.normalized
+        case .proxy: return fixedProxy?.normalized
         case .automatic:
             if isWiFi, let ssid, let rule = wifiRules.first(where: { $0.ssid == ssid }) {
                 return rule.proxy.normalized

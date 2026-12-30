@@ -1,5 +1,147 @@
 import SwiftUI
 
+struct TelegramProxyPickerView: View {
+    @ObservedObject var controller: TelegramProxyController
+    @Environment(\.dismiss) private var dismiss
+    @State private var showingSettings = false
+    @State private var switching = false
+    @State private var testID = UUID()
+
+    private var configuration: TelegramProxyConfiguration { controller.configuration }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    LabeledContent("Applied connection", value: controller.status)
+                    if let error = controller.errorMessage {
+                        Text(error).font(.caption).foregroundStyle(.red)
+                    }
+                }
+                Section("Connection") {
+                    option(.direct, title: "Direct / System VPN", icon: "network")
+                    if configuration.proxy.isValid {
+                        option(.proxy, title: "SOCKS5 proxy", icon: "server.rack")
+                    }
+                    if configuration.webProxy?.isValid == true {
+                        option(.web, title: "WEB proxy", icon: "globe")
+                    }
+                    ForEach(configuration.wifiRules.filter { $0.proxy.isValid }) { rule in
+                        option(.proxy, title: "SOCKS5 proxy", icon: "wifi", rule: rule)
+                    }
+                }
+                if configuration.proxy.isValid || !configuration.wifiRules.isEmpty || configuration.mode == .automatic {
+                    Section("Mode") {
+                        if configuration.proxy.isValid {
+                            option(.localNetwork, title: "Automatic when local proxy is available", icon: "point.3.connected.trianglepath.dotted")
+                        }
+                        if !configuration.wifiRules.isEmpty || configuration.mode == .automatic {
+                            option(.automatic, title: "Automatic by Wi-Fi", icon: "wifi")
+                        }
+                    }
+                }
+                Button("Settings", systemImage: "gearshape") { showingSettings = true }
+            }
+            .disabled(switching)
+            .navigationTitle("Telegram proxy")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Refresh", systemImage: "arrow.clockwise") { testID = UUID() }
+                }
+            }
+            .sheet(isPresented: $showingSettings, onDismiss: { testID = UUID() }) {
+                TelegramProxySettingsView(controller: controller)
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 440, minHeight: 460)
+        #endif
+    }
+
+    private func option(_ mode: TelegramProxyConfiguration.Mode, title: LocalizedStringKey,
+                        icon: String, rule: WiFiProxyRule? = nil) -> some View {
+        var value = configuration
+        value.mode = mode
+        value.fixedRuleID = rule?.id
+        let selected = configuration.mode == mode && (mode != .proxy || configuration.fixedRuleID == rule?.id)
+        let target = value
+        return Button {
+            guard !switching else { return }
+            switching = true
+            Task {
+                _ = await controller.save(target)
+                switching = false
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon).foregroundStyle(Color.accentColor).frame(width: 24)
+                VStack(alignment: .leading, spacing: 3) {
+                    if let rule { Text(verbatim: rule.ssid) } else { Text(title) }
+                    if mode == .proxy, let proxy = target.fixedProxy?.normalized {
+                        Text(verbatim: "\(proxy.server):\(proxy.port)").font(.caption).foregroundStyle(.secondary)
+                    } else if mode == .web, let proxy = target.webProxy {
+                        Text(verbatim: proxy.normalized.server).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if mode == .direct || mode == .proxy || mode == .web {
+                    ProxyLatencyView(controller: controller, target: target).id(testID)
+                }
+                Image(systemName: "checkmark").foregroundStyle(Color.accentColor).opacity(selected ? 1 : 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct ProxyLatencyView: View {
+    let controller: TelegramProxyController
+    let target: TelegramProxyConfiguration
+    @State private var preview: String?
+    @State private var result: String?
+    @State private var failed = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let result {
+                Text(verbatim: result).font(.caption.monospacedDigit())
+                    .foregroundStyle(failed ? Color.secondary : Color.green)
+            } else {
+                if let preview {
+                    Text(verbatim: preview).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                ProgressView().controlSize(.small)
+                    .task {
+                        let message = await controller.connectionPreview(for: target)
+                        guard !Task.isCancelled else { return }
+                        preview = message
+                    }
+            }
+        }
+        .task {
+            guard result == nil else { return }
+            do {
+                let seconds = try await controller.latency(for: target)
+                guard !Task.isCancelled else { return }
+                failed = false
+                result = String(format: "%.0f ms", seconds * 1000)
+            } catch {
+                guard !Task.isCancelled else { return }
+                failed = true
+                result = localizedUI("Unavailable")
+            }
+        }
+    }
+}
+
 struct TelegramProxySettingsView: View {
     @ObservedObject var controller: TelegramProxyController
     @Environment(\.dismiss) private var dismiss
@@ -79,7 +221,20 @@ struct TelegramProxySettingsView: View {
                 }
                 if draft.mode == .proxy || draft.mode == .localNetwork || (draft.mode == .automatic && draft.useProxyForOtherNetworks) {
                     Section("SOCKS5 server") {
-                        proxyFields($draft.proxy)
+                        if draft.mode == .proxy, !draft.wifiRules.isEmpty {
+                            Picker("Connection", selection: $draft.fixedRuleID) {
+                                Text("SOCKS5 proxy").tag(nil as UUID?)
+                                ForEach(draft.wifiRules) { rule in
+                                    Text(verbatim: rule.ssid).tag(Optional(rule.id))
+                                }
+                            }
+                        }
+                        if draft.mode == .proxy, let id = draft.fixedRuleID,
+                           let index = draft.wifiRules.firstIndex(where: { $0.id == id }) {
+                            proxyFields($draft.wifiRules[index].proxy)
+                        } else {
+                            proxyFields($draft.proxy)
+                        }
                         if draft.mode == .localNetwork {
                             Text("Allow local network access. Telisten uses SOCKS5 when available and otherwise follows system routing.")
                                 .font(.caption).foregroundStyle(.secondary)
@@ -118,6 +273,9 @@ struct TelegramProxySettingsView: View {
             }
             .disabled(isSaving || controller.isTestingProxy)
             .navigationTitle("Telegram proxy")
+            .onChange(of: draft.mode) { mode in
+                if mode != .proxy { draft.fixedRuleID = nil }
+            }
             .onChange(of: controller.currentSSID) { ssid in
                 guard let ssid, let id = pendingWiFiRuleID else { return }
                 // Authorization may finish after the rule was added. Only fill

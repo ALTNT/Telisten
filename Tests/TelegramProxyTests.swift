@@ -11,6 +11,20 @@ enum TelegramProxyTests {
         precondition(settings.selectedProxy(isWiFi: true, ssid: "Home") == nil)
         settings.mode = .proxy
         precondition(settings.selectedProxy(isWiFi: false, ssid: nil) == remote)
+        // The quick picker can pin a rule independently of SSID and the default server.
+        var pinned = settings
+        pinned.fixedRuleID = settings.wifiRules[0].id
+        precondition(pinned.isValid && pinned.selectedProxy(isWiFi: false, ssid: nil) == lan)
+        let restoredPin = try JSONDecoder().decode(TelegramProxyConfiguration.self, from: JSONEncoder().encode(pinned))
+        precondition(restoredPin == pinned && restoredPin.proxy == remote)
+        pinned.fixedRuleID = UUID()
+        precondition(!pinned.isValid && pinned.fixedProxy == nil)
+        pinned.fixedRuleID = nil
+        precondition(pinned == settings && pinned.fixedProxy == remote)
+        let oldSettings = try JSONEncoder().encode(settings)
+        precondition(!String(decoding: oldSettings, as: UTF8.self).contains("fixedRuleID"))
+        let restoredSettings = try JSONDecoder().decode(TelegramProxyConfiguration.self, from: oldSettings)
+        precondition(restoredSettings.fixedProxy == remote)
         settings.mode = .automatic
         precondition(settings.isValid)
         precondition(settings.selectedProxy(isWiFi: true, ssid: "Home") == lan)

@@ -101,6 +101,40 @@ final class TelegramProxyController: NSObject, ObservableObject {
         return true
     }
 
+    func latency(for value: TelegramProxyConfiguration) async throws -> Double {
+        try await telegram.measureProxyLatency(value)
+    }
+
+    func connectionPreview(for value: TelegramProxyConfiguration) async -> String? {
+        if await telegram.isConnectedThrough(value) { return localizedUI("Connected to Telegram") }
+        // A TCP connection only confirms that the endpoint answers. Keep it
+        // separate from the end-to-end Telegram latency and send no credentials.
+        let endpoint: SOCKS5ProxyConfiguration
+        switch value.mode {
+        case .proxy:
+            guard let proxy = value.fixedProxy else { return nil }
+            endpoint = proxy
+        case .web:
+            guard let proxy = value.webProxy else { return nil }
+            endpoint = SOCKS5ProxyConfiguration(server: proxy.normalized.server, port: "443")
+        default: return nil
+        }
+        guard !Task.isCancelled, let probe = try? TelegramProxyTCPProbe(proxy: endpoint) else { return nil }
+        let start = ContinuousClock.now
+        do {
+            try await withTaskCancellationHandler {
+                try await probe.run()
+            } onCancel: {
+                Task { @MainActor in probe.cancel() }
+            }
+            let duration = start.duration(to: .now).components
+            let milliseconds = Double(duration.seconds) * 1000 + Double(duration.attoseconds) / 1e15
+            return String(format: "TCP %.0f ms", milliseconds)
+        } catch {
+            return nil
+        }
+    }
+
     func testSavedProxy() async {
         guard !isTestingProxy else { return }
         if configuration.mode == .web, let proxy = configuration.webProxy {
