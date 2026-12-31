@@ -13,6 +13,8 @@ options:
   groupSortPosition: top
   generateEmptyDirectories: true
 packages:
+  AV1Playback:
+    path: Packages/AV1Playback
   TDLibKit:
     url: https://github.com/Swiftgram/TDLibKit.git
     exactVersion: 1.5.2-tdlib-1.8.69-6126ecae
@@ -64,6 +66,8 @@ targets:
   Telisten-iOS:
     templates: [TelistenApp]
     platform: iOS
+    dependencies:
+      - package: AV1Playback
     sources:
       - path: Appicon.icon
         buildPhase: resources
@@ -134,6 +138,8 @@ targets:
   Telisten-macOS:
     templates: [TelistenApp]
     platform: macOS
+    dependencies:
+      - package: AV1Playback
     sources:
       - path: Telisten/MacAssets.xcassets
     info:

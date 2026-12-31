@@ -738,7 +738,7 @@ private struct VideoPlaybackView: View {
             }
             Spacer(minLength: 4)
             VideoTransferSpeed(playback: playback)
-            if controls.pipPossible || controls.pipActive {
+            if playback.softwareLayer == nil && (controls.pipPossible || controls.pipActive) {
                 control(controls.pipActive ? "pip.exit" : "pip.enter", "Picture in Picture") { controls.togglePiP() }
             }
             Menu {
@@ -841,7 +841,7 @@ private struct VideoPlaybackView: View {
     private var iosPlayback: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            IOSVideoSurfaceView(playback: playback, controls: controls)
+            IOSVideoSurfaceView(playback: playback, controls: controls, softwareLayer: playback.softwareLayer)
                 .ignoresSafeArea(.container, edges: controls.fullScreen ? .all : .horizontal)
             if controls.visible && !controls.showingPlaylist {
                 if !controls.locked {
@@ -919,7 +919,13 @@ private struct VideoPlaybackView: View {
         iosPlayback
         #elseif os(macOS)
         VStack(spacing: 0) {
-            VideoSurfaceView(player: playback.player)
+            VStack(spacing: 0) {
+                if let layer = playback.softwareLayer {
+                    SoftwareVideoSurface(layer: layer)
+                }
+                VideoSurfaceView(player: playback.player, audioOnly: playback.softwareLayer != nil)
+                    .frame(height: playback.softwareLayer == nil ? nil : 48)
+            }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.black)
                 .overlay {
@@ -1069,6 +1075,12 @@ private final class IOSVideoControls: NSObject, ObservableObject, @preconcurrenc
         surface = nil
     }
 
+    func updatePiP(software: Bool) {
+        // The native PiP source only sees the AVPlayer layer, not software frames.
+        pip?.canStartPictureInPictureAutomaticallyFromInline = !software
+        if software && pipActive { pip?.stopPictureInPicture() }
+    }
+
     func togglePiP() {
         if pipActive { pip?.stopPictureInPicture() }
         else if pipPossible { pip?.startPictureInPicture() }
@@ -1105,6 +1117,7 @@ private final class IOSVideoControls: NSObject, ObservableObject, @preconcurrenc
         if !fullScreen {
             restoreOrientation()
             surface.playerLayer.videoGravity = .resizeAspect
+            surface.softwareLayer?.videoGravity = .resizeAspect
             return
         }
         let video = surface.playback.choice?.selected ?? surface.playback.original
@@ -1202,10 +1215,33 @@ private final class IOSVideoControls: NSObject, ObservableObject, @preconcurrenc
 // Keep one layer attached across rotation and PiP. Only the video surface
 // receives these recognizers, so sliders and the drawer keep their own touches.
 private final class IOSVideoSurface: UIView {
-    override class var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    // Keep software frames outside AVPlayerLayer's private video hierarchy.
+    let playerLayer = AVPlayerLayer()
     let playback: VideoPlaybackModel
     let controls: IOSVideoControls
+    private(set) var softwareLayer: AVSampleBufferDisplayLayer?
+
+    func setSoftwareLayer(_ newLayer: AVSampleBufferDisplayLayer?) {
+        guard newLayer !== softwareLayer else { return }
+        softwareLayer?.removeFromSuperlayer()
+        softwareLayer = newLayer
+        controls.updatePiP(software: newLayer != nil)
+        if let newLayer {
+            newLayer.videoGravity = playerLayer.videoGravity
+            layer.addSublayer(newLayer)
+            setNeedsLayout()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.frame = bounds
+        softwareLayer?.frame = bounds
+        CATransaction.commit()
+    }
+
     private enum Drag { case time(Double), brightness(CGFloat), volume(Float) }
     private var drag: Drag?
 
@@ -1213,6 +1249,7 @@ private final class IOSVideoSurface: UIView {
         self.playback = playback
         self.controls = controls
         super.init(frame: .zero)
+        layer.addSublayer(playerLayer)
         playerLayer.player = playback.player
         let single = UITapGestureRecognizer(target: self, action: #selector(tap))
         let double = UITapGestureRecognizer(target: self, action: #selector(doubleTap(_:)))
@@ -1250,6 +1287,7 @@ private final class IOSVideoSurface: UIView {
     @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
         guard !controls.locked, gesture.state == .ended else { return }
         playerLayer.videoGravity = gesture.scale > 1 ? .resizeAspectFill : .resizeAspect
+        softwareLayer?.videoGravity = playerLayer.videoGravity
     }
 
     @objc private func panVideo(_ gesture: UIPanGestureRecognizer) {
@@ -1293,9 +1331,12 @@ private final class IOSVideoSurface: UIView {
 private struct IOSVideoSurfaceView: UIViewRepresentable {
     let playback: VideoPlaybackModel
     let controls: IOSVideoControls
+    let softwareLayer: AVSampleBufferDisplayLayer?
 
     func makeUIView(context: Context) -> IOSVideoSurface { IOSVideoSurface(playback: playback, controls: controls) }
-    func updateUIView(_ view: IOSVideoSurface, context: Context) {}
+    func updateUIView(_ view: IOSVideoSurface, context: Context) {
+        view.setSoftwareLayer(softwareLayer)
+    }
     static func dismantleUIView(_ view: IOSVideoSurface, coordinator: ()) {
         view.controls.detach()
         view.playerLayer.player = nil
@@ -1443,8 +1484,24 @@ final class VideoPlaybackWindow: NSObject, NSWindowDelegate {
     }
 }
 
+private struct SoftwareVideoSurface: NSViewRepresentable {
+    let layer: AVSampleBufferDisplayLayer
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.layer = layer
+        view.wantsLayer = true
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        if view.layer !== layer { view.layer = layer }
+    }
+}
+
 private struct VideoSurfaceView: NSViewRepresentable {
     let player: AVPlayer
+    let audioOnly: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator(player: player) }
 
@@ -1452,10 +1509,10 @@ private struct VideoSurfaceView: NSViewRepresentable {
         let view = AVPlayerView()
         view.player = player
         view.videoGravity = .resizeAspect
-        view.controlsStyle = .floating
+        view.controlsStyle = audioOnly ? .inline : .floating
         // Full-screen the entire window so the episode controls stay accessible.
         view.showsFullScreenToggleButton = false
-        view.allowsPictureInPicturePlayback = true
+        view.allowsPictureInPicturePlayback = !audioOnly
         view.speeds = videoPlaybackRates.map { AVPlaybackSpeed(rate: $0, localizedName: "\($0)×") }
         // The floating controls on older macOS versions also expose speed
         // through the action menu, next to the PiP button.
@@ -1473,6 +1530,11 @@ private struct VideoSurfaceView: NSViewRepresentable {
     func updateNSView(_ view: AVPlayerView, context: Context) {
         // Buffering UI updates must not reattach the same player to its view.
         if view.player !== player { view.player = player }
+        let style: AVPlayerViewControlsStyle = audioOnly ? .inline : .floating
+        if view.controlsStyle != style {
+            view.controlsStyle = style
+            view.allowsPictureInPicturePlayback = !audioOnly
+        }
     }
 
     static func dismantleNSView(_ view: AVPlayerView, coordinator: Coordinator) {

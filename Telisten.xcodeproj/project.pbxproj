@@ -76,6 +76,7 @@
 		9D4F8EB1019F966D53BCEE9A /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0572FBB1255C72296722042E /* AppModel.swift */; };
 		9E334BA29740BB2D5E157CB6 /* ArtworkStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E7178D6BBA83D68637B2955 /* ArtworkStore.swift */; };
 		9EB18A3A33E8F3CF0C8C12C5 /* HPRTMP in Frameworks */ = {isa = PBXBuildFile; productRef = EFB8585592FA9759FA21DA85 /* HPRTMP */; };
+		A11000000000000000000010 /* AV1Playback in Frameworks */ = {isa = PBXBuildFile; productRef = A11000000000000000000020 /* AV1Playback */; };
 		9EC58CEE1E915778DC125BFC /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6E071E6CF12082ED188A099 /* RootView.swift */; };
 		9FCFE7DF4B650FF0A701E37B /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6E071E6CF12082ED188A099 /* RootView.swift */; };
 		A007A56DD9BF4F98A488B33B /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2080235AD36DC4C1029E0FAF /* SettingsView.swift */; };
@@ -97,6 +98,7 @@
 		A2C78FE6AD32D6FA639787E5 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE9FEA5BDC3AA9F3698C9E3B /* LibraryView.swift */; };
 		A684C55ABC1C9CE907229E38 /* StreamingAudioResource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AA615A898392D5704AF86F1 /* StreamingAudioResource.swift */; };
 		A7311FF0AAB96815C3B7DF61 /* HPRTMP in Frameworks */ = {isa = PBXBuildFile; productRef = CF748E860183A7D78A52C1A8 /* HPRTMP */; };
+		A11000000000000000000011 /* AV1Playback in Frameworks */ = {isa = PBXBuildFile; productRef = A11000000000000000000021 /* AV1Playback */; };
 		AC800FDB9CEC777265787BBA /* BotSearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7B07A69B310BD8ADB95C699 /* BotSearchView.swift */; };
 		ADE42F8901B5B0E976C8F0AF /* AppConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5E7173B5042D701CCD0BB3F /* AppConfiguration.swift */; };
 		ADE5F30F114D4267B8239321 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A296FC32DFAD74456756D1C /* Components.swift */; };
@@ -269,6 +271,7 @@
 			files = (
 				F00000000000000000000202 /* TDLibKit in Frameworks */,
 				A7311FF0AAB96815C3B7DF61 /* HPRTMP in Frameworks */,
+				A11000000000000000000011 /* AV1Playback in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -278,6 +281,7 @@
 			files = (
 				F00000000000000000000201 /* TDLibKit in Frameworks */,
 				9EB18A3A33E8F3CF0C8C12C5 /* HPRTMP in Frameworks */,
+				A11000000000000000000010 /* AV1Playback in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -467,6 +471,7 @@
 			packageProductDependencies = (
 				F00000000000000000000101 /* TDLibKit */,
 				EFB8585592FA9759FA21DA85 /* HPRTMP */,
+				A11000000000000000000020 /* AV1Playback */,
 			);
 			productName = "Telisten-macOS";
 			productReference = 50601B52E7778D8B4C6D8FB0 /* Telisten.app */;
@@ -488,6 +493,7 @@
 			packageProductDependencies = (
 				F00000000000000000000102 /* TDLibKit */,
 				CF748E860183A7D78A52C1A8 /* HPRTMP */,
+				A11000000000000000000021 /* AV1Playback */,
 			);
 			productName = "Telisten-iOS";
 			productReference = FA45AFCDAD9D81F449E8F27C /* Telisten.app */;
@@ -551,6 +557,7 @@
 			mainGroup = B8C393017F3ECCE98CE1B324;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
+				A11000000000000000000001 /* XCLocalSwiftPackageReference "Packages/AV1Playback" */,
 				F00000000000000000000001 /* XCRemoteSwiftPackageReference "TDLibKit" */,
 				40D58D11717BC18D1EC03093 /* XCRemoteSwiftPackageReference "HPRTMP" */,
 			);
@@ -1222,6 +1229,13 @@
 		};
 /* End XCConfigurationList section */
 
+/* Begin XCLocalSwiftPackageReference section */
+		A11000000000000000000001 /* XCLocalSwiftPackageReference "Packages/AV1Playback" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/AV1Playback;
+		};
+/* End XCLocalSwiftPackageReference section */
+
 /* Begin XCRemoteSwiftPackageReference section */
 		40D58D11717BC18D1EC03093 /* XCRemoteSwiftPackageReference "HPRTMP" */ = {
 			isa = XCRemoteSwiftPackageReference;
@@ -1242,6 +1256,14 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		A11000000000000000000021 /* AV1Playback */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AV1Playback;
+		};
+		A11000000000000000000020 /* AV1Playback */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AV1Playback;
+		};
 		1FB0E2FD13DC6CC2A66C3A67 /* HPRTMP */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 40D58D11717BC18D1EC03093 /* XCRemoteSwiftPackageReference "HPRTMP" */;
