@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import Combine
 import Foundation
+import VideoToolbox
 
 @MainActor
 final class VideoPlaybackModel: ObservableObject {
@@ -10,12 +11,14 @@ final class VideoPlaybackModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var choice: VideoPlaybackChoice?
     @Published var usingOriginal = false
+    @Published private(set) var videoInfo: [String] = []
 
     private let service: TelegramService
     private let accountID: String
-    private var session: UUID?
-    private let original: VideoItem
-    private let progressKey: String
+    @Published private(set) var session: UUID?
+    @Published private(set) var original: VideoItem
+    // Comment copies and the channel original share the same episode progress.
+    private var progressKey: String { "video.progress.\(accountID).\(original.id)" }
     private var resource: StreamingAudioResource?
     private let resourceQueue = DispatchQueue(label: "ad.neko.video.resource-loader")
     private var statusObservation: NSKeyValueObservation?
@@ -27,13 +30,14 @@ final class VideoPlaybackModel: ObservableObject {
     private var hasRestoredProgress = false
     private var canSaveProgress = false
     private var wantsPlayback = false
+    private var stallObservers = Set<AnyCancellable>()
+    private var stalled = false
+    private var playbackRate: Float = 1
 
     init(service: TelegramService, original: VideoItem, accountID: String) {
         self.service = service
         self.original = original
         self.accountID = accountID
-        // Keep one progress record when switching between the post and its reply.
-        progressKey = "video.progress.\(accountID).\(original.id)"
         // Apple requires false when a custom resource loader supplies media
         // bytes: AVPlayer's network predictions do not apply to this transport.
         player.automaticallyWaitsToMinimizeStalling = false
@@ -42,17 +46,43 @@ final class VideoPlaybackModel: ObservableObject {
                 guard let self else { return }
                 let status = self.player.timeControlStatus
                 let reason = self.player.reasonForWaitingToPlay?.rawValue ?? "none"
-                let buffering = self.player.currentItem != nil
-                    && self.player.currentItem?.status != .failed && status == .waitingToPlayAtSpecifiedRate
+                if status == .playing {
+                    self.stalled = false
+                    self.wantsPlayback = true
+                } else if status == .paused, !self.isLoading, !self.stalled,
+                          self.player.currentItem?.isPlaybackBufferEmpty == false {
+                    // AVKit's own pause button bypasses pause() below.
+                    self.wantsPlayback = false
+                }
+                let buffering = self.stalled || (self.player.currentItem?.status == .readyToPlay
+                    && status == .waitingToPlayAtSpecifiedRate)
                 if self.isBuffering != buffering { self.isBuffering = buffering }
+                if self.stalled { self.resumeIfBuffered() }
                 self.updatePlaybackActivity()
                 PlaybackDiagnostics.log("video_state status=\(status.rawValue) reason=\(reason) time=\(self.player.currentTime().seconds)")
             }
         }
     }
 
+    func downloadedSize(for token: UUID) async -> Int64? {
+        await service.videoDownloadedSize(session: token)
+    }
+
+    func select(_ video: VideoItem, prefer1080p: Bool) {
+        guard video.id != original.id else { return }
+        // Save the old item's time before changing the progress key.
+        stop()
+        original = video
+        loadVideo(prefer1080p: prefer1080p, playOriginal: false)
+    }
+
     func start(prefer1080p: Bool, playOriginal: Bool = false) {
         stop()
+        loadVideo(prefer1080p: prefer1080p, playOriginal: playOriginal)
+    }
+
+    private func loadVideo(prefer1080p: Bool, playOriginal: Bool) {
+        let original = original
         let requestID = UUID()
         generation = requestID
         isLoading = true
@@ -84,7 +114,13 @@ final class VideoPlaybackModel: ObservableObject {
                 let url = URL(string: "telisten-video://file/\(video.fileID).\(suffix.isEmpty ? "mp4" : suffix)")!
                 let asset = AVURLAsset(url: url)
                 asset.resourceLoader.setDelegate(resource, queue: resourceQueue)
-                guard try await asset.load(.isPlayable) else { throw AVError(.fileFormatNotRecognized) }
+                PlaybackDiagnostics.log("video_asset fileID=\(video.fileID) extension=\(suffix) mime=\(video.streamingMimeType) size=\(video.size)")
+                let playable = try await asset.load(.isPlayable)
+                if !playable {
+                    PlaybackDiagnostics.log("video_asset_unplayable fileID=\(video.fileID)")
+                    await logTracks(asset, fileID: video.fileID)
+                    throw AVError(.fileFormatNotRecognized)
+                }
                 try Task.checkCancellation()
                 guard generation == requestID else { return }
                 let item = AVPlayerItem(asset: asset)
@@ -93,21 +129,22 @@ final class VideoPlaybackModel: ObservableObject {
                 item.preferredForwardBufferDuration = 60
                 statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
                     let status = item.status
-                    let failed = item.error?.localizedDescription
+                    let failed = item.error
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == requestID else { return }
                         if status == .failed {
-                            self.stop()
-                            self.errorMessage = failed ?? localizedUI("This video format is not supported on this device.")
+                            self.fail(failed ?? AVError(.unknown))
                         } else if status == .readyToPlay {
                             self.restoreProgress(requestID: requestID)
                         }
                     }
                 }
                 player.replaceCurrentItem(with: item)
+                observeStalls(item, requestID: requestID)
                 timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 600), queue: .main) { [weak self] _ in
                     Task { @MainActor [weak self] in self?.saveProgress() }
                 }
+                await logTracks(asset, fileID: video.fileID)
             } catch TelegramService.ServiceError.videoBufferClearInProgress {
                 guard generation == requestID else { return }
                 errorMessage = localizedUI(TelegramService.ServiceError.videoBufferClearInProgress.localizedDescription)
@@ -117,10 +154,108 @@ final class VideoPlaybackModel: ObservableObject {
             }
             catch {
                 guard generation == requestID else { return }
-                stop()
-                errorMessage = error is AVError ? error.localizedDescription : UserFacingError.message(for: error)
+                fail(error)
             }
         }
+    }
+
+    private func logTracks(_ asset: AVURLAsset, fileID: Int) async {
+        do {
+            for track in try await asset.load(.tracks) where track.mediaType == .video || track.mediaType == .audio {
+                try Task.checkCancellation()
+                for format in try await track.load(.formatDescriptions) {
+                    let code = CMFormatDescriptionGetMediaSubType(format).bigEndian
+                    let codec = withUnsafeBytes(of: code) { String(decoding: $0, as: UTF8.self) }
+                    PlaybackDiagnostics.log("video_track fileID=\(fileID) type=\(track.mediaType.rawValue) codec=\(codec)")
+                    guard track.mediaType == .video, videoInfo.isEmpty, player.currentItem?.asset === asset else { continue }
+                    let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+                    let fps = try? await track.load(.nominalFrameRate)
+                    let bitRate = try? await track.load(.estimatedDataRate)
+                    // A previous episode's metadata can finish loading after a switch.
+                    guard !Task.isCancelled, player.currentItem?.asset === asset else { return }
+                    var labels: [String] = []
+                    // VideoToolbox reports codec capability, not AVPlayer's active decoder.
+                    if VTIsHardwareDecodeSupported(CMFormatDescriptionGetMediaSubType(format)) {
+                        labels.append(localizedUI("Hardware decoding supported"))
+                    }
+                    let names = ["avc1": "H.264", "avc3": "H.264", "hvc1": "HEVC", "hev1": "HEVC",
+                                 "av01": "AV1", "vp09": "VP9", "dvhe": "Dolby Vision", "dvh1": "Dolby Vision"]
+                    labels.append(names[codec] ?? codec.uppercased())
+                    if dimensions.width > 0, dimensions.height > 0 {
+                        labels.append("\(dimensions.width)×\(dimensions.height)")
+                    }
+                    if let fps, fps.isFinite, fps > 0 {
+                        labels.append(String(format: fps == fps.rounded() ? "%.0f FPS" : "%.2f FPS", fps))
+                    }
+                    if let bitRate, bitRate.isFinite, bitRate > 0 {
+                        labels.append(bitRate >= 1_000_000 ? String(format: "%.1f Mbps", bitRate / 1_000_000)
+                                                          : String(format: "%.0f Kbps", bitRate / 1_000))
+                    }
+                    videoInfo = labels
+                }
+            }
+        } catch {
+            if !Task.isCancelled { PlaybackDiagnostics.log("video_tracks_failed fileID=\(fileID)", error: error) }
+        }
+    }
+
+    private func fail(_ error: Error) {
+        PlaybackDiagnostics.log("video_playback_failed", error: error)
+        stop()
+        if let avError = error as? AVError {
+            switch avError.code {
+            case .fileFormatNotRecognized, .decoderNotFound, .decodeFailed, .formatUnsupported:
+                errorMessage = localizedUI("This video format is not supported on this device.")
+            default:
+                errorMessage = String(format: localizedUI("Unable to play %@."), original.title)
+            }
+        } else {
+            errorMessage = UserFacingError.message(for: error)
+        }
+    }
+
+    private func observeStalls(_ item: AVPlayerItem, requestID: UUID) {
+        // Changing speed while already playing does not change timeControlStatus.
+        player.publisher(for: \.rate)
+            .filter { $0 > 0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] rate in
+                guard let self, self.generation == requestID else { return }
+                self.playbackRate = rate
+            }.store(in: &stallObservers)
+        // A paused rate alone also occurs on user pauses, seeks and interruptions.
+        NotificationCenter.default.publisher(for: AVPlayerItem.playbackStalledNotification, object: item)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.generation == requestID, self.wantsPlayback,
+                      !self.isLoading, self.player.timeControlStatus != .playing
+                        || self.player.currentItem?.isPlaybackBufferEmpty == true else { return }
+                self.stalled = true
+                self.isBuffering = true
+                self.updatePlaybackActivity()
+                PlaybackDiagnostics.log("video_stalled time=\(self.player.currentTime().seconds)")
+                self.resumeIfBuffered()
+            }.store(in: &stallObservers)
+        item.publisher(for: \.isPlaybackBufferEmpty)
+            .combineLatest(item.publisher(for: \.isPlaybackLikelyToKeepUp), item.publisher(for: \.loadedTimeRanges))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.generation == requestID else { return }
+                self.resumeIfBuffered()
+            }.store(in: &stallObservers)
+    }
+
+    private func resumeIfBuffered() {
+        guard stalled, wantsPlayback, player.timeControlStatus == .paused,
+              let item = player.currentItem, item.status == .readyToPlay else { return }
+        let time = item.currentTime()
+        let end = item.loadedTimeRanges.map(\.timeRangeValue).first { $0.containsTime(time) }?.end
+        let buffered = (end?.seconds ?? time.seconds) - time.seconds
+        guard VideoStallRecovery.canResume(empty: item.isPlaybackBufferEmpty, likelyToKeepUp: item.isPlaybackLikelyToKeepUp,
+                                           buffered: buffered, remaining: item.duration.seconds - time.seconds, rate: playbackRate) else { return }
+        stalled = false
+        PlaybackDiagnostics.log("video_resume time=\(time.seconds) buffered=\(buffered) rate=\(playbackRate)")
+        player.rate = playbackRate
     }
 
     private func restoreProgress(requestID: UUID) {
@@ -143,7 +278,7 @@ final class VideoPlaybackModel: ObservableObject {
     private func updatePlaybackActivity() {
         guard !isLoading, let session else { return }
         // AVKit controls can pause or resume AVPlayer directly.
-        let active = player.timeControlStatus != .paused
+        let active = stalled || player.timeControlStatus != .paused
         let service = service
         playbackActivityTask?.cancel()
         playbackActivityTask = Task { await service.setVideoPlaybackActive(active, session: session) }
@@ -160,6 +295,7 @@ final class VideoPlaybackModel: ObservableObject {
 
     func pause() {
         PlaybackDiagnostics.log("video_pause time=\(player.currentTime().seconds)")
+        stalled = false
         isBuffering = false
         wantsPlayback = false
         saveProgress()
@@ -169,6 +305,7 @@ final class VideoPlaybackModel: ObservableObject {
 
     func stop() {
         PlaybackDiagnostics.log("video_stop time=\(player.currentTime().seconds)")
+        stalled = false
         isBuffering = false
         wantsPlayback = false
         saveProgress()
@@ -180,7 +317,9 @@ final class VideoPlaybackModel: ObservableObject {
         player.pause()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
+        stallObservers.removeAll()
         statusObservation = nil
+        videoInfo = []
         player.replaceCurrentItem(with: nil)
         resource?.cancelAll()
         resource = nil

@@ -1623,6 +1623,14 @@ actor TelegramService {
         return token
     }
 
+    // TDLib's local byte count includes prefetch but does not grow on cache reads.
+    func videoDownloadedSize(session: UUID) async -> Int64? {
+        guard let fileID = videoSessions[session], let client else { return nil }
+        let file = try? await client.getFile(fileId: fileID)
+        guard videoSessions[session] == fileID else { return nil }
+        return file?.local.downloadedSize
+    }
+
     func setVideoPlaybackActive(_ active: Bool, session: UUID) {
         guard !Task.isCancelled, videoSessions[session] != nil else { return }
         if active {

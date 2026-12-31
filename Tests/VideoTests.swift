@@ -21,6 +21,13 @@ enum VideoTests {
     static func log(_ value: String) { FileHandle.standardOutput.write(Data((value + "\n").utf8)) }
 
     static func main() async throws {
+        precondition(!VideoStallRecovery.canResume(empty: true, likelyToKeepUp: true, buffered: 5, remaining: 10, rate: 1))
+        precondition(!VideoStallRecovery.canResume(empty: false, likelyToKeepUp: false, buffered: 2, remaining: 10, rate: 2))
+        precondition(VideoStallRecovery.canResume(empty: false, likelyToKeepUp: false, buffered: 4, remaining: .nan, rate: 2))
+        precondition(VideoStallRecovery.canResume(empty: false, likelyToKeepUp: false, buffered: 0.5, remaining: 0.5, rate: 1))
+        precondition(!VideoStallRecovery.canResume(empty: false, likelyToKeepUp: true, buffered: 1, remaining: 0, rate: 1))
+        log("PASS: stall recovery respects playback rate, empty buffers and the end of the video")
+
         let logMarker = "diagnostic_export_test_\(UUID().uuidString)"
         PlaybackDiagnostics.log(logMarker)
         let exportedLogs = try await PlaybackDiagnostics.exportLogs()
@@ -34,6 +41,14 @@ enum VideoTests {
         defer { try? FileManager.default.removeItem(at: secondExport) }
         precondition(secondExport != exportedLogs, "Share snapshots must not overwrite one another")
         log("PASS: diagnostic snapshot includes queued events, version header and unique export files")
+
+        let playlist = VideoPlaylist([item(100), item(90), item(80)])
+        precondition(playlist.neighbor(of: item(90), by: 1)?.id == item(100).id)
+        precondition(playlist.neighbor(of: item(90), by: -1)?.id == item(80).id)
+        precondition(playlist.neighbor(of: item(80), by: -1) == nil)
+        precondition(playlist.neighbor(of: item(100), by: 1) == nil)
+        precondition(playlist.neighbor(of: item(75), by: 1) == nil)
+        log("PASS: video playlist follows channel chronology without wrapping at either end")
 
         let videoPage = VideoPage(items: [item(100), item(90), item(80)], nextOffset: 80)
         let documentPage = VideoPage(items: [item(90), item(85)], nextOffset: 85)

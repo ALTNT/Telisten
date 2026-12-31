@@ -178,6 +178,21 @@ struct VideoItem: Identifiable, Hashable, Sendable {
     }
 }
 
+struct VideoPlaylist {
+    let items: [VideoItem]
+
+    init(_ videos: [VideoItem]) {
+        // Channel searches return newest first. Next should advance to a newer post.
+        items = videos.sorted { $0.messageID < $1.messageID }
+    }
+
+    func neighbor(of video: VideoItem, by step: Int) -> VideoItem? {
+        guard let index = items.firstIndex(where: { $0.id == video.id }),
+              items.indices.contains(index + step) else { return nil }
+        return items[index + step]
+    }
+}
+
 struct VideoPage: Sendable {
     var items: [VideoItem]
     var nextOffset: Int64?
@@ -257,6 +272,16 @@ struct VideoBufferWindow {
     func contains(offset: Int64, length: Int64) -> Bool {
         offset >= self.offset && length >= 0 && offset <= self.offset + self.length
             && length <= self.offset + self.length - offset
+    }
+}
+
+enum VideoStallRecovery {
+    static func canResume(empty: Bool, likelyToKeepUp: Bool, buffered: Double, remaining: Double, rate: Float) -> Bool {
+        // Only count contiguous data at the playhead. A short final segment
+        // must be able to resume even when it cannot fill two seconds.
+        guard !empty, rate > 0, !remaining.isFinite || remaining > 0 else { return false }
+        return likelyToKeepUp || buffered >= 2 * Double(rate)
+            || (remaining.isFinite && buffered > 0 && buffered + 0.05 >= remaining)
     }
 }
 
