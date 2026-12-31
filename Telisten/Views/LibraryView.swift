@@ -465,9 +465,26 @@ struct LibraryView: View {
             #endif
             ToolbarItem(placement: .primaryAction) {
                 HStack {
-                    Button("Telegram proxy", systemImage: "checkmark.shield") {
+                    Button {
                         showProxyPicker = true
+                    } label: {
+                        Image(systemName: connectionStatus == .ready ? "checkmark.shield" : "shield")
+                            .overlay {
+                                if connectionStatus != .ready {
+                                    // Animate only the inner ring, keeping the shield fixed.
+                                    TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                                        let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
+                                        Circle()
+                                            .trim(from: 0, to: 0.72)
+                                            .stroke(style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                                            .scaleEffect(0.46)
+                                            .rotationEffect(.degrees(phase * 360))
+                                    }
+                                }
+                            }
                     }
+                    .accessibilityLabel(Text("Telegram proxy"))
+                    .accessibilityValue(Text(connectionStatus.message))
                     Button("Listen Together", systemImage: "dot.radiowaves.left.and.right") {
                         model.showListenTogetherSheet = true
                     }
