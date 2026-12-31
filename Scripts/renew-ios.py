@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 
+import build_cache
 import ios_bridge
 
 
@@ -198,11 +199,14 @@ def connected_device(selector, previous=None):
 
 
 def build(udid, expected_team):
-    # Keep Xcode's default DerivedData and reuse the existing package/build cache.
     command = ["xcodebuild", "-project", "Telisten.xcodeproj", "-scheme", "Telisten-Personal",
                "-configuration", "Personal", "-destination", "platform=iOS,id=" + udid,
                "-destination-timeout", "30", "-disableAutomaticPackageResolution",
                "-skipPackageUpdates", "SWIFT_EMIT_LOC_STRINGS=NO"]
+    # Settings and build must agree on the app location used by devicectl.
+    cache = build_cache.cache_root()
+    if cache:
+        command.extend(["-derivedDataPath", str(cache / "iOS")])
     settings = json.loads(run(*command, "-showBuildSettings", "-json", timeout=180))
     target = next(item["buildSettings"] for item in settings if item["target"] == "Telisten-iOS")
     if target["PRODUCT_BUNDLE_IDENTIFIER"] != BUNDLE or target["CONFIGURATION"] != "Personal":

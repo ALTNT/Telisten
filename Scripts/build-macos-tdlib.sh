@@ -2,8 +2,9 @@
 set -euo pipefail
 
 project_dir=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-source_packages_dir=${TELISTEN_SWIFT_PACKAGES:-/private/tmp/TelistenSwiftPackages}
-work_root=${TELISTEN_MAC_TDLIB_BUILD_ROOT:-/private/tmp/TelistenMacTDLib}
+cache_root=$(/usr/bin/python3 "$project_dir/Scripts/build_cache.py")
+source_packages_dir=${TELISTEN_SWIFT_PACKAGES:-$cache_root/TelistenSwiftPackages}
+work_root=${TELISTEN_MAC_TDLIB_BUILD_ROOT:-$cache_root/TelistenMacTDLib}
 jobs=${TELISTEN_TDLIB_JOBS:-4}
 minimum_os='13.0'
 td_revision='6126ecaea2f3c3d673c89d72b82518101cc6a51d'
@@ -116,8 +117,13 @@ if [ ! -f "$build_dir/complete" ] || [ ! -f "$binary" ]; then
 fi
 
 python3 "$verifier" "$binary" "$minimum_os"
-cp -f "$binary" "$framework/Versions/A/TDLibFramework"
-/usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $minimum_os" "$framework/Resources/Info.plist"
+# Preserve timestamps when SwiftPM already has the verified macOS archive.
+if ! cmp -s "$binary" "$framework/Versions/A/TDLibFramework"; then
+  cp -f "$binary" "$framework/Versions/A/TDLibFramework"
+fi
+if [ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$framework/Resources/Info.plist")" != "$minimum_os" ]; then
+  /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $minimum_os" "$framework/Resources/Info.plist"
+fi
 # The replaced static archive no longer matches the downloaded signature.
 rm -rf "$framework/Versions/A/_CodeSignature" "$framework/_CodeSignature"
 echo "Installed TDLibFramework $td_revision for macOS $minimum_os (arm64, x86_64)"
