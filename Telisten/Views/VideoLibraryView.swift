@@ -441,6 +441,7 @@ private struct VideoTransferSpeed: View {
     }
 }
 
+#if os(macOS)
 private struct VideoEpisodeControls: View {
     @ObservedObject var playback: VideoPlaybackModel
     let playlist: VideoPlaylist
@@ -448,9 +449,7 @@ private struct VideoEpisodeControls: View {
     @State private var showingPlaylist = false
     @State private var volume: Float = 1
     @State private var muted = false
-    #if os(macOS)
     @State private var pinned = false
-    #endif
 
     var body: some View {
         HStack(spacing: 0) {
@@ -461,10 +460,9 @@ private struct VideoEpisodeControls: View {
             }
             .accessibilityLabel("Video playlist")
             .help("Video playlist")
-            .popover(isPresented: $showingPlaylist) { playlistView }
-            #if os(iOS)
-            Spacer(minLength: 0)
-            #endif
+            .popover(isPresented: $showingPlaylist) {
+                VideoPlaylistPanel(playback: playback, playlist: playlist, showingPlaylist: $showingPlaylist, select: select)
+            }
             Button {
                 if volume == 0 { playback.player.volume = 1 }
                 playback.player.isMuted = volume > 0 && !muted
@@ -479,7 +477,6 @@ private struct VideoEpisodeControls: View {
             }), in: 0...1)
             .frame(minWidth: 64, idealWidth: 100, maxWidth: 120)
             .accessibilityLabel("Volume")
-            #if os(macOS)
             Button {
                 pinned.toggle()
                 VideoPlaybackWindow.shared.setPinned(pinned)
@@ -495,7 +492,6 @@ private struct VideoEpisodeControls: View {
             }
             .accessibilityLabel("Full screen")
             .help("Full screen")
-            #endif
         }
         .buttonStyle(.plain)
         // Reflect volume changes from AVKit's own controls as well.
@@ -517,8 +513,16 @@ private struct VideoEpisodeControls: View {
         .accessibilityLabel(Text(title))
         .help(Text(title))
     }
+}
+#endif
 
-    private var playlistView: some View {
+private struct VideoPlaylistPanel: View {
+    @ObservedObject var playback: VideoPlaybackModel
+    let playlist: VideoPlaylist
+    @Binding var showingPlaylist: Bool
+    let select: (VideoItem) -> Void
+
+    var body: some View {
         VStack(spacing: 0) {
             HStack {
                 Text("Video playlist").font(.headline)
@@ -556,8 +560,6 @@ private struct VideoEpisodeControls: View {
         }
         #if os(macOS)
         .frame(width: 380, height: 360)
-        #else
-        .presentationDetents([.medium, .large])
         #endif
     }
 }
@@ -572,7 +574,7 @@ private struct VideoPlaybackView: View {
     @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
     @Environment(\.isPresented) private var isPresented
-    @State private var isPictureInPictureActive = false
+    @StateObject private var controls = IOSVideoControls()
     #endif
     @State private var started = false
     @State private var showingVideoInfo = false
@@ -625,20 +627,21 @@ private struct VideoPlaybackView: View {
         }
     }
 
+    #endif
+
+    #if os(macOS)
     private var episodeControls: some View {
         VideoEpisodeControls(playback: playback, playlist: playlist) { video in
             musicPlayer.pause()
             playback.select(video, prefer1080p: prefer1080p)
-            #if os(macOS)
             VideoPlaybackWindow.shared.didSelect(video)
-            #endif
         }
     }
     #endif
 
     private func closePlayback() {
         #if os(iOS)
-        // End the session on an explicit close, before dismissing the cover.
+        controls.restoreOrientation()
         playback.stop()
         #endif
         dismiss()
@@ -653,14 +656,19 @@ private struct VideoPlaybackView: View {
         }
         #if os(iOS)
         .onDisappear {
-            // AVKit full-screen presentation also hides this view. Keep its
-            // item and resource loader alive while the playback cover is open.
+            controls.finishBoost()
             PlaybackDiagnostics.log("video_view_disappear presented=\(isPresented)")
-            if !isPresented { playback.stop() }
+            if !isPresented {
+                controls.restoreOrientation()
+                playback.stop()
+            }
         }
         .onChange(of: isPresented) { presented in
             // Also clean up when the cover is dismissed by its presenting view.
-            if !presented { playback.stop() }
+            if !presented {
+                controls.restoreOrientation()
+                playback.stop()
+            }
         }
         #elseif !os(macOS)
         .onDisappear { playback.stop() }
@@ -677,7 +685,11 @@ private struct VideoPlaybackView: View {
         .onChange(of: scenePhase) { phase in
             // AVKit starts PiP before moving the app into the background.
             // Keep its resource loader playing while the floating video is active.
-            if phase == .background, !isPictureInPictureActive { playback.pause() }
+            if phase != .active { controls.finishBoost() }
+            if phase == .background {
+                controls.restoreBrightness()
+                if !controls.pipActive { playback.pause() }
+            }
         }
         #elseif !os(macOS)
         .onChange(of: scenePhase) { phase in
@@ -686,74 +698,225 @@ private struct VideoPlaybackView: View {
         #endif
     }
 
-    @ViewBuilder private var playbackContent: some View {
-        #if os(iOS)
+    #if os(iOS)
+    private func selectEpisode(_ video: VideoItem) {
+        controls.showingPlaylist = false
+        controls.show()
+        guard video.id != playback.original.id else { return }
+        controls.finishBoost()
+        controls.scrubbing = nil
+        musicPlayer.pause()
+        playback.select(video, prefer1080p: prefer1080p)
+    }
+
+    private func control(_ symbol: String, _ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+        Button {
+            controls.interaction += 1
+            action()
+        } label: {
+            Image(systemName: symbol).frame(width: 42, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel(Text(title))
+    }
+
+    private var videoHeader: some View {
+        HStack(spacing: 2) {
+            control(controls.fullScreen ? "chevron.left" : "xmark", controls.fullScreen ? "Exit full screen" : "Done") {
+                if controls.fullScreen { controls.toggleFullScreen() }
+                else { closePlayback() }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(playback.original.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                if let choice = playback.choice {
+                    Group {
+                        if choice.selected.id != choice.original.id { Text("Playing 1080P from comments") }
+                        else if choice.commentsUnavailable { Text("Comments unavailable. Playing the original video.") }
+                        else { Text("Playing the original video") }
+                    }
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            VideoTransferSpeed(playback: playback)
+            if controls.pipPossible || controls.pipActive {
+                control(controls.pipActive ? "pip.exit" : "pip.enter", "Picture in Picture") { controls.togglePiP() }
+            }
+            Menu {
+                Button("Play original video") { playback.start(prefer1080p: false, playOriginal: true) }
+            } label: {
+                Image(systemName: "ellipsis.circle").frame(width: 40, height: 44)
+            }
+            .accessibilityLabel("Play original video")
+        }
+        .padding(.horizontal, 6).padding(.top, 4).padding(.bottom, 18)
+        .background(LinearGradient(colors: [.black.opacity(0.85), .clear], startPoint: .top, endPoint: .bottom))
+    }
+
+    private var videoTimeline: some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+            let duration = playback.player.currentItem?.duration.seconds ?? 0
+            let end = duration.isFinite && duration > 0 ? duration : 0
+            let time = controls.scrubbing ?? playback.player.currentTime().seconds
+            let position = time.isFinite ? min(end, max(0, time)) : 0
+            HStack(spacing: 10) {
+                Text(DisplayFormat.duration(position))
+                Slider(value: Binding(get: { position }, set: { controls.scrubbing = $0 }),
+                       in: 0...max(1, end)) { editing in
+                    controls.adjusting = editing
+                    if !editing, let target = controls.scrubbing {
+                        controls.seek(target)
+                        controls.scrubbing = nil
+                    }
+                }
+                .disabled(end == 0)
+                .accessibilityLabel("Playback position")
+                Text(DisplayFormat.duration(end))
+            }
+            .monospacedDigit().font(.caption)
+        }
+    }
+
+    private var videoFooter: some View {
+        VStack(spacing: 2) {
+            videoInfoBadges
+            videoTimeline
+            HStack(spacing: 0) {
+                videoInfoButton
+                control(controls.muted || controls.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                        controls.muted || controls.volume == 0 ? "Unmute" : "Mute") {
+                    if controls.volume == 0 { controls.setVolume(1) }
+                    else { playback.player.isMuted.toggle() }
+                }
+                Slider(value: Binding(get: { controls.muted ? 0 : controls.volume }, set: { controls.setVolume($0) }),
+                       in: 0...1) { controls.adjusting = $0 }
+                    .frame(minWidth: 48, maxWidth: 120)
+                    .accessibilityLabel("Volume")
+                Spacer(minLength: 4)
+                Menu {
+                    ForEach(videoPlaybackRates, id: \.self) { rate in
+                        Button {
+                            controls.setSpeed(rate)
+                        } label: {
+                            if rate == controls.speed { Label("\(rate)×", systemImage: "checkmark") }
+                            else { Text(verbatim: "\(rate)×") }
+                        }
+                    }
+                } label: {
+                    Text(verbatim: String(format: "%g×", controls.speed))
+                        .font(.subheadline.bold()).frame(minWidth: 52, minHeight: 44)
+                }
+                .accessibilityLabel("Playback speed")
+                control("list.bullet", "Video playlist") { controls.showingPlaylist = true }
+                control(controls.fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                        controls.fullScreen ? "Exit full screen" : "Full screen") { controls.toggleFullScreen() }
+            }
+        }
+        .padding(.horizontal, 12).padding(.top, 18)
+        .background(LinearGradient(colors: [.clear, .black.opacity(0.9)], startPoint: .top, endPoint: .bottom))
+    }
+
+    private var transport: some View {
+        let previous = playlist.neighbor(of: playback.original, by: -1)
+        let next = playlist.neighbor(of: playback.original, by: 1)
+        let active = controls.playing || playback.isBuffering
+        return HStack(spacing: 18) {
+            control("backward.end.fill", "Previous episode") { if let previous { selectEpisode(previous) } }
+                .disabled(previous == nil).opacity(previous == nil ? 0.35 : 1)
+            Button { controls.togglePlayback() } label: {
+                ZStack {
+                    Circle().fill(.black.opacity(0.5)).frame(width: 60, height: 60)
+                    if playback.isBuffering { ProgressView().controlSize(.large) }
+                    else { Image(systemName: active ? "pause.fill" : "play.fill").font(.title) }
+                }
+            }
+            .accessibilityLabel(active ? Text("Pause") : Text("Play"))
+            .disabled(playback.isLoading)
+            control("forward.end.fill", "Next episode") { if let next { selectEpisode(next) } }
+                .disabled(next == nil).opacity(next == nil ? 0.35 : 1)
+        }
+        .font(.title2)
+        .shadow(radius: 3)
+    }
+
+    private var iosPlayback: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            // One native player owns the controls in both portrait and landscape.
-            IOSVideoSurfaceView(player: playback.player, buffering: playback.$isBuffering, isPictureInPictureActive: $isPictureInPictureActive)
-                .ignoresSafeArea(.container, edges: .horizontal)
+            IOSVideoSurfaceView(playback: playback, controls: controls)
+                .ignoresSafeArea(.container, edges: controls.fullScreen ? .all : .horizontal)
+            if controls.visible && !controls.showingPlaylist {
+                if !controls.locked {
+                    VStack(spacing: 0) {
+                        videoHeader
+                        Spacer(minLength: 0)
+                        videoFooter
+                    }
+                    if playback.errorMessage == nil && !playback.isLoading { transport }
+                }
+                HStack {
+                    Spacer()
+                    control(controls.locked ? "lock.fill" : "lock.open", controls.locked ? "Unlock" : "Lock controls") {
+                        controls.locked.toggle()
+                        controls.show()
+                    }
+                    .background(.black.opacity(0.5), in: Circle())
+                }.padding(.trailing, 8)
+            }
             if let error = playback.errorMessage {
-                VStack(spacing: 12) {
-                    Text(error).multilineTextAlignment(.center)
+                VStack(spacing: 10) {
+                    Text(error).multilineTextAlignment(.center).lineLimit(3)
                     Button("Retry") { playback.start(prefer1080p: prefer1080p, playOriginal: playback.usingOriginal) }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .foregroundStyle(.white)
+                        .buttonStyle(.borderedProminent).tint(.red)
                 }
                 .padding().background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                .padding()
-            } else if playback.isLoading || playback.isBuffering {
+                .padding(.horizontal, 48)
+            } else if playback.isLoading || (playback.isBuffering && (!controls.visible || controls.locked)) {
                 ProgressView(playback.isLoading ? "Preparing video…" : "Buffering video…")
                     .padding().background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                     .allowsHitTesting(false)
             }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                videoInfoBadges.padding(.horizontal, 8)
-                HStack(spacing: 0) {
-                    videoInfoButton
-                    episodeControls
-                }
+            if let feedback = controls.feedback {
+                Text(verbatim: feedback).monospacedDigit().padding(12)
+                    .background(.black.opacity(0.8), in: Capsule()).allowsHitTesting(false)
             }
-            .padding(.horizontal, 8).padding(.vertical, 2).background(.black)
-        }
-        // Keep the header clear of AVKit's volume and full-screen controls.
-        .safeAreaInset(edge: .top, spacing: 0) {
-            HStack(spacing: 12) {
-                Button { closePlayback() } label: {
-                    Image(systemName: "xmark").frame(width: 44, height: 44)
+            if controls.showingPlaylist {
+                Color.black.opacity(0.45).ignoresSafeArea().onTapGesture {
+                    controls.showingPlaylist = false
+                    controls.show()
                 }
-                .accessibilityLabel("Done")
-                if let choice = playback.choice {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(choice.selected.title).font(.subheadline).lineLimit(1)
-                        if choice.selected.id != choice.original.id {
-                            Text("Playing 1080P from comments").font(.caption).foregroundStyle(.secondary)
-                        } else if choice.commentsUnavailable {
-                            Text("Comments unavailable. Playing the original video.").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        } else {
-                            Text("Playing the original video").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
+                GeometryReader { geometry in
+                    VideoPlaylistPanel(playback: playback, playlist: playlist, showingPlaylist: $controls.showingPlaylist,
+                                       select: { selectEpisode($0) })
+                        .frame(width: min(360, geometry.size.width * 0.85), height: geometry.size.height)
+                        .background(.ultraThinMaterial)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                Spacer(minLength: 0)
-                VideoTransferSpeed(playback: playback)
-                Menu {
-                    Button("Play original video") { playback.start(prefer1080p: false, playOriginal: true) }
-                } label: {
-                    Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Play original video")
+                .transition(.move(edge: .trailing))
             }
-            .padding(.horizontal, 8)
-            .background(.black)
         }
-        .foregroundStyle(.white)
-        .tint(.white)
-        .preferredColorScheme(.dark)
-        .statusBarHidden()
+        .animation(.easeOut(duration: 0.2), value: controls.showingPlaylist)
+        .foregroundStyle(.white).tint(.white).buttonStyle(.plain)
+        .preferredColorScheme(.dark).statusBarHidden()
+        .persistentSystemOverlays(controls.fullScreen && !controls.visible ? .hidden : .automatic)
+        .onChange(of: showingVideoInfo) { _ in controls.show() }
+        .onChange(of: controls.showingPlaylist) { _ in controls.show() }
+        .onChange(of: controls.adjusting) { _ in controls.show() }
+        .onChange(of: playback.errorMessage) { error in
+            if error != nil { controls.locked = false; controls.show() }
+        }
+        .task(id: controls.interaction) {
+            guard controls.visible, !controls.showingPlaylist, !controls.adjusting,
+                  !UIAccessibility.isVoiceOverRunning else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            if (controls.playing || controls.locked) && !controls.adjusting && !controls.showingPlaylist {
+                controls.visible = false
+            }
+        }
+    }
+    #endif
+
+    @ViewBuilder private var playbackContent: some View {
+        #if os(iOS)
+        iosPlayback
         #elseif os(macOS)
         VStack(spacing: 0) {
             VideoSurfaceView(player: playback.player)
@@ -845,130 +1008,297 @@ private struct VideoPlaybackView: View {
 }
 
 #if os(iOS)
-private struct IOSVideoSurfaceView: UIViewControllerRepresentable {
-    let player: AVPlayer
-    let buffering: Published<Bool>.Publisher
-    @Binding var isPictureInPictureActive: Bool
+@MainActor
+private final class IOSVideoControls: NSObject, ObservableObject, @preconcurrency AVPictureInPictureControllerDelegate {
+    @Published var visible = true
+    @Published var locked = false
+    @Published var fullScreen = false
+    @Published var showingPlaylist = false
+    @Published var playing = false
+    @Published var pipActive = false
+    @Published var pipPossible = false
+    @Published var feedback: String?
+    @Published var volume: Float = 1
+    @Published var muted = false
+    @Published var speed: Float = 1
+    @Published var scrubbing: Double?
+    @Published var interaction = 0
+    @Published var adjusting = false
+    weak var surface: IOSVideoSurface?
+    private var pip: AVPictureInPictureController?
+    private var observations = Set<AnyCancellable>()
+    private var feedbackTask: Task<Void, Never>?
+    private weak var playbackScene: UIWindowScene?
+    private var previousOrientation: UIInterfaceOrientationMask?
+    private var originalBrightness: CGFloat?
+    private weak var screen: UIScreen?
+    private var boosting = false
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(isPictureInPictureActive: $isPictureInPictureActive)
-    }
-
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
-        controller.player = player
-        controller.videoGravity = .resizeAspect
-        controller.showsPlaybackControls = true
-        controller.allowsPictureInPicturePlayback = true
+    func attach(_ surface: IOSVideoSurface) {
+        self.surface = surface
+        let player = surface.playback.player
+        player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)
+            .sink { [weak self, weak surface] status in
+                guard let self else { return }
+                self.playing = status != .paused
+                if self.playing { self.interaction += 1 }
+                else if surface?.playback.isBuffering == false { self.show() }
+            }.store(in: &observations)
+        player.publisher(for: \.volume).receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.volume = $0 }.store(in: &observations)
+        player.publisher(for: \.isMuted).receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.muted = $0 }.store(in: &observations)
+        guard AVPictureInPictureController.isPictureInPictureSupported(),
+              let controller = AVPictureInPictureController(playerLayer: surface.playerLayer) else { return }
+        pip = controller
+        controller.delegate = self
         controller.canStartPictureInPictureAutomaticallyFromInline = true
-        controller.speeds = videoPlaybackRates.map { AVPlaybackSpeed(rate: $0, localizedName: "\($0)×") }
-        controller.delegate = context.coordinator
-        context.coordinator.observeBuffering(buffering, in: controller)
-        return controller
+        controller.publisher(for: \.isPictureInPicturePossible).receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.pipPossible = $0 }.store(in: &observations)
     }
 
-    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
-        if controller.player !== player { controller.player = player }
+    func detach() {
+        finishBoost()
+        observations.removeAll()
+        feedbackTask?.cancel()
+        pip?.delegate = nil
+        pip?.stopPictureInPicture()
+        pip = nil
+        restoreOrientation()
+        restoreBrightness()
+        surface = nil
     }
 
-    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: Coordinator) {
-        coordinator.restoreOrientation()
+    func togglePiP() {
+        if pipActive { pip?.stopPictureInPicture() }
+        else if pipPossible { pip?.startPictureInPicture() }
     }
 
-    @MainActor
-    final class Coordinator: NSObject, @preconcurrency AVPlayerViewControllerDelegate {
-        private weak var scene: UIWindowScene?
-        private var previousOrientation: UIInterfaceOrientationMask?
-        private var bufferingObserver: AnyCancellable?
-        private let spinner = UIActivityIndicatorView(style: .large)
-        private var fullScreen = false
-        private var buffering = false
+    func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        pipActive = true
+    }
 
-        // The SwiftUI overlay stays behind when AVKit presents its own controller.
-        func observeBuffering(_ publisher: Published<Bool>.Publisher, in controller: AVPlayerViewController) {
-            guard let overlay = controller.contentOverlayView else { return }
-            spinner.color = .white
-            spinner.isUserInteractionEnabled = false
-            spinner.translatesAutoresizingMaskIntoConstraints = false
-            overlay.addSubview(spinner)
-            NSLayoutConstraint.activate([
-                spinner.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
-                spinner.centerYAnchor.constraint(equalTo: overlay.centerYAnchor)
-            ])
-            bufferingObserver = publisher.sink { [weak self] value in
-                self?.buffering = value
-                self?.updateSpinner()
+    func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        pipActive = false
+        if UIApplication.shared.applicationState == .background { surface?.playback.pause() }
+    }
+
+    func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        pipActive = false
+        PlaybackDiagnostics.log("video_pip_failed", error: error)
+        if UIApplication.shared.applicationState == .background { surface?.playback.pause() }
+    }
+
+    func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(surface?.window != nil)
+    }
+
+    func show() {
+        visible = true
+        interaction += 1
+    }
+
+    func toggleFullScreen() {
+        guard let surface, let scene = surface.window?.windowScene else { return }
+        fullScreen.toggle()
+        if !fullScreen {
+            restoreOrientation()
+            surface.playerLayer.videoGravity = .resizeAspect
+            return
+        }
+        let video = surface.playback.choice?.selected ?? surface.playback.original
+        let size = surface.playback.player.currentItem?.presentationSize ?? .zero
+        let wide = size == .zero ? video.width > video.height : size.width > size.height
+        guard wide, scene.interfaceOrientation.isPortrait else { return }
+        playbackScene = scene
+        previousOrientation = scene.interfaceOrientation == .portraitUpsideDown ? .portraitUpsideDown : .portrait
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { error in
+            PlaybackDiagnostics.log("video_landscape_failed", error: error)
+        }
+    }
+
+    func restoreOrientation() {
+        guard let previousOrientation else { return }
+        self.previousOrientation = nil
+        playbackScene?.requestGeometryUpdate(.iOS(interfaceOrientations: previousOrientation)) { error in
+            PlaybackDiagnostics.log("video_orientation_restore_failed", error: error)
+        }
+    }
+
+    func restoreBrightness() {
+        if let originalBrightness { screen?.brightness = originalBrightness }
+        originalBrightness = nil
+    }
+
+    func setBrightness(_ value: CGFloat) {
+        guard let screen = surface?.window?.screen else { return }
+        if originalBrightness == nil {
+            self.screen = screen
+            originalBrightness = screen.brightness
+        }
+        screen.brightness = min(1, max(0, value))
+        flash("☀  \(Int(screen.brightness * 100))%")
+    }
+
+    func setVolume(_ value: Float) {
+        guard let player = surface?.playback.player else { return }
+        player.volume = min(1, max(0, value))
+        player.isMuted = false
+    }
+
+    func togglePlayback() {
+        guard let playback = surface?.playback, playback.player.currentItem?.status == .readyToPlay else { return }
+        if playing || playback.isBuffering { playback.pause() }
+        else {
+            if let item = playback.player.currentItem, item.currentTime() >= item.duration {
+                playback.player.seek(to: .zero)
+            }
+            playback.player.play()
+        }
+        show()
+    }
+
+    func setSpeed(_ rate: Float) {
+        speed = rate
+        surface?.playback.setVideoSpeed(rate)
+        show()
+    }
+
+    func beginBoost() {
+        guard !locked, playing else { return }
+        boosting = true
+        surface?.playback.setVideoSpeed(2)
+        feedbackTask?.cancel()
+        feedback = "2×"
+    }
+
+    func finishBoost() {
+        guard boosting else { return }
+        boosting = false
+        surface?.playback.setVideoSpeed(speed)
+        feedback = nil
+    }
+
+    func flash(_ text: String) {
+        feedbackTask?.cancel()
+        feedback = text
+        feedbackTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(800)) } catch { return }
+            self?.feedback = nil
+        }
+    }
+
+    func seek(_ seconds: Double) {
+        guard let player = surface?.playback.player, let item = player.currentItem,
+              item.status == .readyToPlay, seconds.isFinite, item.duration.seconds.isFinite else { return }
+        let target = min(item.duration.seconds, max(0, seconds))
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        flash(DisplayFormat.duration(target))
+        interaction += 1
+    }
+}
+
+// Keep one layer attached across rotation and PiP. Only the video surface
+// receives these recognizers, so sliders and the drawer keep their own touches.
+private final class IOSVideoSurface: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    let playback: VideoPlaybackModel
+    let controls: IOSVideoControls
+    private enum Drag { case time(Double), brightness(CGFloat), volume(Float) }
+    private var drag: Drag?
+
+    init(playback: VideoPlaybackModel, controls: IOSVideoControls) {
+        self.playback = playback
+        self.controls = controls
+        super.init(frame: .zero)
+        playerLayer.player = playback.player
+        let single = UITapGestureRecognizer(target: self, action: #selector(tap))
+        let double = UITapGestureRecognizer(target: self, action: #selector(doubleTap(_:)))
+        double.numberOfTapsRequired = 2
+        single.require(toFail: double)
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(panVideo(_:)))
+        pan.maximumNumberOfTouches = 1
+        addGestureRecognizer(single)
+        addGestureRecognizer(double)
+        addGestureRecognizer(pan)
+        addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(hold(_:))))
+        addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:))))
+        controls.attach(self)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    @objc private func tap() {
+        if controls.visible { controls.visible = false } else { controls.show() }
+    }
+
+    @objc private func doubleTap(_ gesture: UITapGestureRecognizer) {
+        guard !controls.locked else { return }
+        let fraction = gesture.location(in: self).x / max(1, bounds.width)
+        let offset = VideoGestureTarget.doubleTapOffset(fraction: fraction)
+        if offset == 0 { controls.togglePlayback() }
+        else { controls.seek(playback.player.currentTime().seconds + offset) }
+    }
+
+    @objc private func hold(_ gesture: UILongPressGestureRecognizer) {
+        if gesture.state == .began { controls.beginBoost() }
+        if [.ended, .failed, .cancelled].contains(gesture.state) { controls.finishBoost() }
+    }
+
+    @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
+        guard !controls.locked, gesture.state == .ended else { return }
+        playerLayer.videoGravity = gesture.scale > 1 ? .resizeAspectFill : .resizeAspect
+    }
+
+    @objc private func panVideo(_ gesture: UIPanGestureRecognizer) {
+        let delta = gesture.translation(in: self)
+        if gesture.state == .began {
+            guard !controls.locked, let screen = window?.screen else { return }
+            if abs(delta.x) > abs(delta.y) {
+                guard playback.player.currentTime().seconds.isFinite else { return }
+                drag = .time(playback.player.currentTime().seconds)
+            } else if gesture.location(in: self).x < bounds.midX {
+                drag = .brightness(screen.brightness)
+            } else {
+                drag = .volume(controls.muted ? 0 : controls.volume)
             }
         }
-
-        private func updateSpinner() {
-            if fullScreen && buffering { spinner.startAnimating() }
-            else { spinner.stopAnimating() }
-        }
-
-        func playerViewController(_ playerViewController: AVPlayerViewController,
-                                  willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
-            scene = playerViewController.view.window?.windowScene
-            let orientation = scene?.interfaceOrientation
-            coordinator.animate(alongsideTransition: nil) { [weak self, weak playerViewController] transition in
-                guard let self, !transition.isCancelled else { return }
-                self.fullScreen = true
-                self.updateSpinner()
-                guard let size = playerViewController?.player?.currentItem?.presentationSize,
-                      size.width > size.height, orientation?.isPortrait == true, let scene = self.scene else { return }
-                self.previousOrientation = orientation == .portraitUpsideDown ? .portraitUpsideDown : .portrait
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { error in
-                    PlaybackDiagnostics.log("video_landscape_failed", error: error)
-                }
+        guard let drag else { return }
+        if gesture.state == .changed {
+            let change = -delta.y / max(1, bounds.height)
+            switch drag {
+            case .time(let start):
+                guard let duration = playback.player.currentItem?.duration.seconds,
+                      let target = VideoGestureTarget.scrub(start: start, fraction: delta.x / max(1, bounds.width),
+                                                            duration: duration) else { return }
+                controls.scrubbing = target
+                controls.flash(DisplayFormat.duration(target))
+            case .brightness(let start): controls.setBrightness(start + change)
+            case .volume(let start):
+                let volume = min(1, max(0, start + Float(change)))
+                controls.setVolume(volume)
+                controls.flash(localizedUI("Volume") + "  \(Int(volume * 100))%")
             }
         }
-
-        func playerViewController(_ playerViewController: AVPlayerViewController,
-                                  willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
-            coordinator.animate(alongsideTransition: nil) { [weak self] transition in
-                guard !transition.isCancelled else { return }
-                self?.restoreOrientation()
-            }
+        if [.ended, .cancelled, .failed].contains(gesture.state) {
+            if case .time = drag, gesture.state == .ended, let target = controls.scrubbing { controls.seek(target) }
+            controls.scrubbing = nil
+            self.drag = nil
         }
+    }
+}
 
-        func restoreOrientation() {
-            fullScreen = false
-            updateSpinner()
-            guard let previousOrientation else { return }
-            self.previousOrientation = nil
-            scene?.requestGeometryUpdate(.iOS(interfaceOrientations: previousOrientation)) { error in
-                PlaybackDiagnostics.log("video_orientation_restore_failed", error: error)
-            }
-        }
+private struct IOSVideoSurfaceView: UIViewRepresentable {
+    let playback: VideoPlaybackModel
+    let controls: IOSVideoControls
 
-        private var isPictureInPictureActive: Binding<Bool>
-
-        init(isPictureInPictureActive: Binding<Bool>) {
-            self.isPictureInPictureActive = isPictureInPictureActive
-        }
-
-        func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
-            isPictureInPictureActive.wrappedValue = true
-        }
-
-        func playerViewController(_ playerViewController: AVPlayerViewController, failedToStartPictureInPictureWithError error: Error) {
-            isPictureInPictureActive.wrappedValue = false
-        }
-
-        func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
-            isPictureInPictureActive.wrappedValue = false
-        }
-
-        func playerViewControllerShouldAutomaticallyDismissAtPictureInPictureStart(_ playerViewController: AVPlayerViewController) -> Bool {
-            // Dismissing the cover would stop the model and its byte requests.
-            false
-        }
-
-        func playerViewController(_ playerViewController: AVPlayerViewController,
-                                  restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
-            // The playback cover remains presented for the lifetime of PiP.
-            completionHandler(true)
-        }
+    func makeUIView(context: Context) -> IOSVideoSurface { IOSVideoSurface(playback: playback, controls: controls) }
+    func updateUIView(_ view: IOSVideoSurface, context: Context) {}
+    static func dismantleUIView(_ view: IOSVideoSurface, coordinator: ()) {
+        view.controls.detach()
+        view.playerLayer.player = nil
     }
 }
 #endif

@@ -344,3 +344,133 @@ final class StreamingAudioResource: NSObject, AVAssetResourceLoaderDelegate, @un
         _ = takeTask(for: identifier)
     }
 }
+
+// A virtual MP4 edit: keep every sample offset and the TDLib cache unchanged.
+// Only the sample-entry type at the verified stsd offset can be substituted.
+struct HEVCCompatibility: Sendable {
+    let typeOffset: Int64
+
+    func apply(to bytes: Data, at offset: Int64) -> Data {
+        let replacement = Array("hvc1".utf8)
+        let start = max(offset, typeOffset)
+        let end = min(offset + Int64(bytes.count), typeOffset + 4)
+        guard start < end else { return bytes }
+        var result = bytes
+        // AVFoundation may split the four bytes between requests or seek into them.
+        for position in start..<end {
+            result[bytes.startIndex + Int(position - offset)] = replacement[Int(position - typeOffset)]
+        }
+        return result
+    }
+
+    private struct Box {
+        let type: String
+        let start: Int64
+        let body: Range<Int64>
+    }
+
+    static func inspect(size: Int64, read: AudioByteProvider) async throws -> HEVCCompatibility? {
+        guard size >= 8 else { return nil }
+        var budget = 160
+        func bytes(_ offset: Int64, _ count: Int) async throws -> Data {
+            try Task.checkCancellation()
+            let data = try await read(offset, Int32(count))
+            guard data.count == count else { throw URLError(.cannotDecodeContentData) }
+            return data
+        }
+
+        // Read headers only. Jump over mdat, sample tables and artwork even for
+        // multi-gigabyte files with a trailing moov. Bound all untrusted lengths.
+        func boxes(_ range: Range<Int64>, stopAtMovie: Bool = false) async throws -> [Box]? {
+            var result: [Box] = []
+            var cursor = range.lowerBound
+            while cursor < range.upperBound {
+                let remaining = range.upperBound - cursor
+                guard remaining >= 8, budget > 0 else { return nil }
+                budget -= 1
+                let header = try await bytes(cursor, 8)
+                let type = String(decoding: header.suffix(4), as: UTF8.self)
+                var length = header.prefix(4).reduce(Int64(0)) { ($0 << 8) | Int64($1) }
+                var prefix: Int64 = 8
+                if length == 1 {
+                    guard remaining >= 16 else { return nil }
+                    let extended = try await bytes(cursor + 8, 8)
+                    guard let value = Int64(exactly: extended.reduce(UInt64(0), { ($0 << 8) | UInt64($1) })) else { return nil }
+                    length = value
+                    prefix = 16
+                } else if length == 0 {
+                    length = remaining
+                }
+                guard length >= prefix, length <= remaining else { return nil }
+                result.append(Box(type: type, start: cursor, body: (cursor + prefix)..<(cursor + length)))
+                cursor += length
+                if stopAtMovie && type == "moov" { break }
+            }
+            return result
+        }
+
+        guard let roots = try await boxes(0..<size, stopAtMovie: true),
+              roots.contains(where: { $0.type == "ftyp" }),
+              let movie = roots.last, movie.type == "moov",
+              let children = try await boxes(movie.body),
+              !children.contains(where: { $0.type == "mvex" }) else { return nil }
+        var candidate: HEVCCompatibility?
+        for track in children where track.type == "trak" {
+            guard let media = try await boxes(track.body)?.first(where: { $0.type == "mdia" }),
+                  let parts = try await boxes(media.body),
+                  let handler = parts.first(where: { $0.type == "hdlr" }), handler.body.count >= 12 else { return nil }
+            guard try await bytes(handler.body.lowerBound + 8, 4).elementsEqual("vide".utf8) else { continue }
+            // Do not guess between alternate tracks, encrypted entries or multiple descriptions.
+            guard candidate == nil,
+                  let info = parts.first(where: { $0.type == "minf" }),
+                  let table = try await boxes(info.body)?.first(where: { $0.type == "stbl" }),
+                  let descriptions = try await boxes(table.body)?.first(where: { $0.type == "stsd" }),
+                  descriptions.body.count >= 8,
+                  try await bytes(descriptions.body.lowerBound, 8) == Data([0,0,0,0,0,0,0,1]),
+                  let entries = try await boxes(descriptions.body.dropFirst(8)), entries.count == 1,
+                  let entry = entries.first, entry.type == "hev1", entry.body.count >= 78,
+                  let extensions = try await boxes(entry.body.dropFirst(78)),
+                  !extensions.contains(where: { $0.type == "sinf" }),
+                  extensions.filter({ $0.type == "hvcC" }).count == 1,
+                  let config = extensions.first(where: { $0.type == "hvcC" }),
+                  (23...65536).contains(config.body.count) else { return nil }
+            let record = try await bytes(config.body.lowerBound, config.body.count)
+            guard validConfiguration(Array(record)) else { return nil }
+            candidate = HEVCCompatibility(typeOffset: entry.start + 4)
+        }
+        return candidate
+    }
+
+    private static func validConfiguration(_ record: [UInt8]) -> Bool {
+        guard record[0] == 1 else { return false }
+        let nalLength = Int(record[21] & 3) + 1
+        guard nalLength != 3 else { return false }
+        var cursor = 23
+        var sets: [Data] = []
+        var types = Set<UInt8>()
+        for _ in 0..<Int(record[22]) {
+            guard cursor + 3 <= record.count else { return false }
+            let type = record[cursor] & 0x3f
+            let count = Int(record[cursor + 1]) * 256 + Int(record[cursor + 2])
+            cursor += 3
+            guard count <= 64 else { return false }
+            for _ in 0..<count {
+                guard cursor + 2 <= record.count else { return false }
+                let length = Int(record[cursor]) * 256 + Int(record[cursor + 1])
+                cursor += 2
+                guard length >= 2, cursor + length <= record.count,
+                      record[cursor] >> 1 == type, record[cursor + 1] & 7 != 0 else { return false }
+                if (32...34).contains(type) {
+                    types.insert(type)
+                    sets.append(Data(record[cursor..<(cursor + length)]))
+                }
+                cursor += length
+            }
+        }
+        // Require actual VPS, SPS and PPS in hvcC. Never invent or move parameter sets.
+        guard cursor == record.count, types.count == 3,
+              let format = try? CMVideoFormatDescription(hevcParameterSets: sets, nalUnitHeaderLength: nalLength) else { return false }
+        let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+        return dimensions.width > 0 && dimensions.height > 0
+    }
+}

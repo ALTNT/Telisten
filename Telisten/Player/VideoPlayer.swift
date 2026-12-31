@@ -106,20 +106,47 @@ final class VideoPlaybackModel: ObservableObject {
                 }
                 session = token
                 let service = service
-                let resource = StreamingAudioResource(fileSize: video.size, mimeType: video.streamingMimeType) { offset, length in
+                let provider: AudioByteProvider = { offset, length in
                     try await service.videoBytes(video, session: token, offset: offset, length: length)
                 }
+                let resource = StreamingAudioResource(fileSize: video.size, mimeType: video.streamingMimeType, provider: provider)
                 self.resource = resource
                 let suffix = (video.fileName as NSString).pathExtension
                 let url = URL(string: "telisten-video://file/\(video.fileID).\(suffix.isEmpty ? "mp4" : suffix)")!
-                let asset = AVURLAsset(url: url)
+                var asset = AVURLAsset(url: url)
                 asset.resourceLoader.setDelegate(resource, queue: resourceQueue)
                 PlaybackDiagnostics.log("video_asset fileID=\(video.fileID) extension=\(suffix) mime=\(video.streamingMimeType) size=\(video.size)")
                 let playable = try await asset.load(.isPlayable)
                 if !playable {
                     PlaybackDiagnostics.log("video_asset_unplayable fileID=\(video.fileID)")
                     await logTracks(asset, fileID: video.fileID)
-                    throw AVError(.fileFormatNotRecognized)
+                    try Task.checkCancellation()
+                    guard video.streamingMimeType == "video/mp4",
+                          let tracks = try? await asset.loadTracks(withMediaType: .video), tracks.count == 1,
+                          let formats = try? await tracks[0].load(.formatDescriptions), formats.count == 1,
+                          CMFormatDescriptionGetMediaSubType(formats[0]) == 0x68657631 else { // hev1
+                        throw AVError(.fileFormatNotRecognized)
+                    }
+                    guard let patch = try await HEVCCompatibility.inspect(size: video.size, read: provider) else {
+                        PlaybackDiagnostics.log("video_hevc_skipped fileID=\(video.fileID) reason=unsupported_layout_or_configuration")
+                        throw AVError(.fileFormatNotRecognized)
+                    }
+                    try Task.checkCancellation()
+                    guard generation == requestID else { return }
+                    // A separate URL and loader keep AVFoundation's original probe
+                    // and any outstanding reads isolated from the compatibility retry.
+                    resource.cancelAll()
+                    let fallback = StreamingAudioResource(fileSize: video.size, mimeType: video.streamingMimeType) { offset, length in
+                        let data = try await provider(offset, length)
+                        return patch.apply(to: data, at: offset)
+                    }
+                    self.resource = fallback
+                    asset = AVURLAsset(url: url.deletingPathExtension().appendingPathExtension("hvc1.mp4"))
+                    asset.resourceLoader.setDelegate(fallback, queue: resourceQueue)
+                    PlaybackDiagnostics.log("video_hevc_retry fileID=\(video.fileID) offset=\(patch.typeOffset)")
+                    let compatible = try await asset.load(.isPlayable)
+                    PlaybackDiagnostics.log("video_hevc_result fileID=\(video.fileID) playable=\(compatible)")
+                    guard compatible else { throw AVError(.fileFormatNotRecognized) }
                 }
                 try Task.checkCancellation()
                 guard generation == requestID else { return }
@@ -292,6 +319,15 @@ final class VideoPlaybackModel: ObservableObject {
         let completed = duration.isFinite && duration > 0 && seconds >= duration - 5
         UserDefaults.standard.set(completed ? 0 : seconds, forKey: progressKey)
     }
+
+    #if os(iOS)
+    func setVideoSpeed(_ rate: Float) {
+        // Keep the chosen speed across pauses, buffering and episode switches.
+        playbackRate = rate
+        player.defaultRate = rate
+        if player.rate > 0 { player.rate = rate }
+    }
+    #endif
 
     func pause() {
         PlaybackDiagnostics.log("video_pause time=\(player.currentTime().seconds)")

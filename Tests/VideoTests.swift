@@ -21,6 +21,15 @@ enum VideoTests {
     static func log(_ value: String) { FileHandle.standardOutput.write(Data((value + "\n").utf8)) }
 
     static func main() async throws {
+        precondition(VideoGestureTarget.doubleTapOffset(fraction: 0.1) == -10)
+        precondition(VideoGestureTarget.doubleTapOffset(fraction: 0.5) == 0)
+        precondition(VideoGestureTarget.doubleTapOffset(fraction: 0.9) == 10)
+        precondition(VideoGestureTarget.scrub(start: 50, fraction: -0.5, duration: 3600) == 0)
+        precondition(VideoGestureTarget.scrub(start: 50, fraction: 0.5, duration: 3600) == 140)
+        precondition(VideoGestureTarget.scrub(start: 50, fraction: 0.5, duration: 60) == 60)
+        precondition(VideoGestureTarget.scrub(start: 50, fraction: 0.5, duration: .nan) == nil)
+        log("PASS: double tap zones, swipe distance, timeline bounds and unavailable duration")
+
         precondition(!VideoStallRecovery.canResume(empty: true, likelyToKeepUp: true, buffered: 5, remaining: 10, rate: 1))
         precondition(!VideoStallRecovery.canResume(empty: false, likelyToKeepUp: false, buffered: 2, remaining: 10, rate: 2))
         precondition(VideoStallRecovery.canResume(empty: false, likelyToKeepUp: false, buffered: 4, remaining: .nan, rate: 2))
@@ -255,14 +264,78 @@ enum VideoTests {
         precondition(soughtBytes.count == 64)
         log("PASS: exact video ranges, cancelled read reaches provider, and seek after cancellation")
 
-        // Generate a real H.264 MP4 using only system frameworks, then decode a
-        // frame through the same custom range resource loader used by videos.
+        let avc = try await makeMovie(.h264)
+        let avcPatch = try await inspect(avc)
+        precondition(avcPatch == nil)
+        try await decode(avc)
+        let movie = try await makeMovie(.hevc)
+        let originalPatch = try await inspect(movie)
+        precondition(originalPatch == nil)
+        // Retag the system encoder's valid hvc1 entry, leaving its HEVC samples intact.
+        let stsd = movie.range(of: Data("stsd".utf8))!
+        let type = stsd.upperBound + 12
+        precondition(movie[type..<(type + 4)].elementsEqual("hvc1".utf8))
+        var tagged = movie
+        tagged.replaceSubrange(type..<(type + 4), with: "hev1".utf8)
+        try await probeHEVC(tagged)
+        guard let patch = try await inspect(tagged) else { preconditionFailure("Valid HEVC configuration was rejected") }
+        precondition(patch.typeOffset == type)
+        precondition(patch.apply(to: tagged, at: 0) == movie)
+        for index in type..<(type + 4) {
+            precondition(patch.apply(to: tagged[index...index], at: Int64(index)).elementsEqual(movie[index...index]))
+        }
+        try await decode(tagged, patch: patch)
+        var broken = tagged
+        let config = broken.range(of: Data("hvcC".utf8))!.upperBound
+        broken[config + 22] = 0
+        let invalidPatch = try await inspect(broken)
+        precondition(invalidPatch == nil)
+        // A sparse extended-size mdat simulates a >4 GiB movie without allocating it.
+        let moov = tagged.range(of: Data("moov".utf8))!.lowerBound - 4
+        let movieTail = Data(tagged[moov...])
+        let head = Data([0,0,0,8] + Array("ftyp".utf8) + [0,0,0,1] + Array("mdat".utf8) + [0,0,0,1,0,0,0,0])
+        let base: Int64 = 8 + 4_294_967_296
+        let large = try await HEVCCompatibility.inspect(size: base + Int64(movieTail.count)) { offset, count in
+            let start = Int(offset >= base ? offset - base : offset)
+            return (offset >= base ? movieTail : head).subdata(in: start..<(start + Int(count)))
+        }
+        precondition(large?.typeOffset == base + Int64(type - moov))
+        let malformed = try await inspect(Data([0,0,0,1] + Array("moov".utf8) + Array(repeating: 255, count: 8)))
+        precondition(malformed == nil)
+        log("PASS: HEVC retry, byte-exact split reads, invalid configuration, 64-bit box offsets and streamed H.264/HEVC decoding")
+    }
+
+    static func probeHEVC(_ data: Data) async throws {
+        let resource = StreamingAudioResource(fileSize: Int64(data.count), mimeType: "video/mp4") { offset, length in
+            data.subdata(in: Int(offset)..<(Int(offset) + Int(length)))
+        }
+        defer { resource.cancelAll() }
+        let asset = AVURLAsset(url: URL(string: "telisten-video://test/hev1.mp4")!)
+        asset.resourceLoader.setDelegate(resource, queue: DispatchQueue(label: "video-hevc-probe"))
+        let playable = try await asset.load(.isPlayable)
+        log("Original hev1 playable=\(playable)")
+        // Systems that already support this file never need the retry.
+        if !playable {
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            precondition(tracks.count == 1)
+            let formats = try await tracks[0].load(.formatDescriptions)
+            precondition(formats.count == 1 && CMFormatDescriptionGetMediaSubType(formats[0]) == 0x68657631)
+        }
+    }
+
+    static func inspect(_ data: Data) async throws -> HEVCCompatibility? {
+        try await HEVCCompatibility.inspect(size: Int64(data.count)) { offset, count in
+            data.subdata(in: Int(offset)..<(Int(offset) + Int(count)))
+        }
+    }
+
+    static func makeMovie(_ codec: AVVideoCodecType) async throws -> Data {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("telisten-video-\(UUID()).mp4")
         defer { try? FileManager.default.removeItem(at: url) }
         log("Generating MP4 fixture")
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 180
+            AVVideoCodecKey: codec, AVVideoWidthKey: 320, AVVideoHeightKey: 180
         ])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
@@ -291,13 +364,18 @@ enum VideoTests {
         log("Finishing MP4")
         await writer.finishWriting()
         precondition(writer.status == .completed, "Could not generate MP4 fixture")
-        let data = try Data(contentsOf: url)
+        return try Data(contentsOf: url)
+    }
+
+    static func decode(_ data: Data, patch: HEVCCompatibility? = nil) async throws {
         let resource = StreamingAudioResource(fileSize: Int64(data.count), mimeType: "video/mp4") { offset, length in
             precondition(offset >= 0 && length > 0)
-            return data.subdata(in: Int(offset)..<min(data.count, Int(offset) + Int(length)))
+            let bytes = data.subdata(in: Int(offset)..<min(data.count, Int(offset) + Int(length)))
+            return patch?.apply(to: bytes, at: offset) ?? bytes
         }
         defer { resource.cancelAll() }
-        let asset = AVURLAsset(url: URL(string: "telisten-video://test/clip.mp4")!)
+        let path = patch == nil ? "clip.mp4" : "hev1.hvc1.mp4"
+        let asset = AVURLAsset(url: URL(string: "telisten-video://test/\(path)")!)
         asset.resourceLoader.setDelegate(resource, queue: DispatchQueue(label: "video-test-loader"))
         log("Loading streamed MP4 metadata")
         let playable = try await asset.load(.isPlayable)
@@ -307,6 +385,5 @@ enum VideoTests {
         let generator = AVAssetImageGenerator(asset: asset)
         let image = try await generator.image(at: CMTime(seconds: 0.5, preferredTimescale: 600))
         precondition(image.image.width == 320 && image.image.height == 180)
-        print("PASS: 1080P matching, wrong episode/ad rejection, document fallback, and real MP4 byte-range decoding")
     }
 }

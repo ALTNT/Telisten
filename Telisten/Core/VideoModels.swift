@@ -275,6 +275,20 @@ struct VideoBufferWindow {
     }
 }
 
+enum VideoGestureTarget {
+    static func doubleTapOffset(fraction: Double) -> Double {
+        if fraction < 1.0 / 3 { return -10 }
+        if fraction > 2.0 / 3 { return 10 }
+        return 0
+    }
+
+    static func scrub(start: Double, fraction: Double, duration: Double) -> Double? {
+        guard start.isFinite, fraction.isFinite, duration.isFinite, duration > 0 else { return nil }
+        // Limit one full-width swipe to three minutes even for long films.
+        return min(duration, max(0, start + fraction * min(duration, 180)))
+    }
+}
+
 enum VideoStallRecovery {
     static func canResume(empty: Bool, likelyToKeepUp: Bool, buffered: Double, remaining: Double, rate: Float) -> Bool {
         // Only count contiguous data at the playhead. A short final segment
