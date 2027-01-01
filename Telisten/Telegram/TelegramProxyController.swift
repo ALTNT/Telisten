@@ -79,6 +79,8 @@ final class TelegramProxyController: NSObject, ObservableObject {
                 if self.configuration.mode == .automatic || self.configuration.mode == .localNetwork {
                     await self.refresh(retryLocalProxy: false)
                 }
+                // Fixed SOCKS5 routes can stall too, even without a path change.
+                await self.telegram.checkSOCKS5Connection()
             }
         }
         await refresh()
@@ -95,9 +97,13 @@ final class TelegramProxyController: NSObject, ObservableObject {
             errorMessage = localizedUI("Could not save proxy settings in Keychain.")
             return false
         }
+        let unchanged = configuration == value
         configuration = value
         proxyTestResult = nil
         await refresh()
+        if unchanged {
+            await telegram.reconnectIfConnecting(reason: "proxy_selected")
+        }
         return true
     }
 
@@ -308,7 +314,16 @@ final class TelegramProxyController: NSObject, ObservableObject {
         for _ in 0..<attempts {
             guard let probe = try? TelegramProxyTCPProbe(proxy: proxy, localInterface: interface) else { return }
             localProbe = probe
-            let available = (try? await probe.run()) != nil
+            let available: Bool
+            do {
+                try await probe.run()
+                available = true
+                if previous == nil { PlaybackDiagnostics.log("proxy_lan_handshake_ready") }
+            } catch {
+                guard revision == refreshRevision, !Task.isCancelled else { return }
+                PlaybackDiagnostics.log("proxy_lan_handshake_failed", error: error)
+                available = false
+            }
             guard revision == refreshRevision else { return }
             localProbe = nil
             localNetworkState.update(proxy: proxy, available: available)

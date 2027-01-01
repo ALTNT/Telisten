@@ -4,9 +4,61 @@ private enum PlaybackDiagnostics {
     static func log(_ event: String, error: Error? = nil) {}
 }
 
+private enum SearchMessagesFilter { case searchMessagesFilterVideo, searchMessagesFilterDocument }
+private struct TestLocalHistory { let messages: [TestVideoMessage]? }
+private struct TestVideoMessages { let messages: [TestVideoMessage] }
+private struct TestVideoMessage { let id: Int64 }
+private enum TelegramMapping {
+    static func video(from message: TestVideoMessage) -> VideoItem? {
+        VideoItem(chatID: 1, messageID: message.id, fileID: 1, fileName: "test.mp4", mimeType: "video/mp4",
+                  caption: "", duration: 600, size: 100, width: 1920, height: 1080, hasComments: false)
+    }
+}
+
 private final class ForegroundTestClient: @unchecked Sendable {
     let id: Int32
     var closeCount = 0
+    var refreshCount = 0
+    var probeFailures = 0
+    var searchFailures = 0
+    var videoRequests = 0
+    var documentTimeout = false
+    var documentRequests = 0
+    var waitForRefresh = false
+    var pendingVideo: ((Result<TestVideoMessages, Error>) -> Void)?
+    var historyRequests = 0
+    func getChatHistory(chatId: Int64, fromMessageId: Int64, limit: Int, offset: Int, onlyLocal: Bool,
+                        completion: @escaping (Result<TestLocalHistory, Error>) -> Void) throws {
+        precondition(onlyLocal && fromMessageId == 0)
+        historyRequests += 1
+        completion(.success(TestLocalHistory(messages: [.init(id: 17)])))
+    }
+    func testNetwork(completion: @escaping (Result<Void, Error>) -> Void) throws {
+        if probeFailures > 0 {
+            probeFailures -= 1
+            completion(.failure(URLError(.timedOut)))
+        } else { completion(.success(())) }
+    }
+    func setNetworkType(type: String?, completion: @escaping (Result<Void, Error>) -> Void) throws {
+        refreshCount += 1
+        pendingVideo?(.success(TestVideoMessages(messages: [.init(id: 42)])))
+        pendingVideo = nil
+        completion(.success(()))
+    }
+    func searchChatMessages(chatId: Int64, filter: SearchMessagesFilter, fromMessageId: Int64,
+                            limit: Int, offset: Int, query: String, senderId: Int?, topicId: Int?,
+                            completion: @escaping (Result<TestVideoMessages, Error>) -> Void) throws {
+        if filter == .searchMessagesFilterVideo {
+            videoRequests += 1
+            if waitForRefresh { pendingVideo = completion; return }
+            if videoRequests <= searchFailures { completion(.failure(URLError(.timedOut))); return }
+            completion(.success(TestVideoMessages(messages: [.init(id: 42)])))
+        } else {
+            documentRequests += 1
+            if documentTimeout { completion(.failure(URLError(.timedOut))) }
+            else { completion(.success(TestVideoMessages(messages: []))) }
+        }
+    }
     var onClose: (@Sendable () -> Void)?
     init(id: Int32) { self.id = id }
     func close(completion: @escaping (Result<Void, Error>) -> Void) throws {
@@ -23,6 +75,23 @@ private actor ForegroundConnectionHarness {
     var reconnectingClient = false
     var closingClientID: Int32?
     var proxyClientReady = true
+    var importedMusicIsForeground = true
+    var isShuttingDown = false
+    var proxyHealth = SOCKS5ConnectionHealth()
+    var transportHealth = TelegramTransportHealth()
+    var connectionStateObservers: [UUID: AsyncStream<String>.Continuation] = [:]
+    let videoSearches = VideoSharedRequests<VideoPage>()
+    let networkProbes = VideoSharedRequests<Void>()
+    var videoSessions: [UUID: Int] = [:]
+    func startVideo() { videoSessions[UUID()] = 42 }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    func storageURL(for id: String) -> URL { directory.appendingPathComponent(id) }
+    func dropMemoryCache() { recentVideoPages.removeAll() }
+    var recentVideoPages: [(chatID: Int64, items: [VideoItem])] = []
+    var cacheUsers: [Int32: Int] = [:]
+    var activeVideoSessions: Set<UUID> = []
+    var desiredProxy = "socks5"
+    var appliedProxy = "socks5"
     let original = ForegroundTestClient(id: 1)
     var client: ForegroundTestClient?
     var accountID = "original"
@@ -49,12 +118,15 @@ private actor ForegroundConnectionHarness {
     func deliverUpdate(from id: Int32) async { await receiveClientUpdate(Data("{}".utf8), from: id) }
     func setState(_ state: String) { connectionState = state }
     func changeAccount() { accountID = "different" }
+    func stopCacheMaintenance() {}
+    func changeRoute() { proxyHealth.resetConnection() }
     func clearAuthorization() { authorizationState = nil }
     func readableLoginError(_ error: Error) -> Error { error }
     func receiveUpdate(_ data: Data) async { acceptedUpdates += 1 }
     func closeWebProxyCarriers(for clientID: Int32) async {}
     func requireReadyClient() async throws -> ForegroundTestClient {
         guard !reconnectingClient, closingClientID == nil else { throw ServiceError.noConnection }
+        if let client { return client }
         let opened = ForegroundTestClient(id: 2)
         client = opened
         proxyClientReady = true
@@ -66,10 +138,14 @@ private actor ForegroundConnectionHarness {
         (original.closeCount, reopenCount, closingClientID, acceptedUpdates, mediaHandles["video"])
     }
 
+    // VIDEO_LIST_METHOD
     // FOREGROUND_CONNECTION_METHODS
 }
 
+private typealias TelegramService = ForegroundServiceProbe
+
 private actor ForegroundServiceProbe {
+    nonisolated func closeWebProxyCarriersForShutdown() {}
     func setImportedMusicForeground(_ foreground: Bool) {}
     private var calls = 0
     func hasAuthorizedSession() -> Bool { true }
@@ -115,6 +191,21 @@ private final class ForegroundAppHarness {
 private enum ForegroundConnectionTests {
     @MainActor
     static func main() async throws {
+        var health = SOCKS5ConnectionHealth()
+        precondition(health.poll(state: "connectionStateReady", now: 0) == .probe)
+        precondition(health.poll(state: "connectionStateReady", now: 15) == .skip)
+        precondition(health.poll(state: "connectionStateConnectingToProxy", now: 30) == .probe)
+        precondition(health.poll(state: "connectionStateConnecting", now: 45) == .probe)
+        precondition(health.poll(state: "connectionStateConnecting", now: 60) == .recover)
+        health.recordRecovery(now: 60)
+        precondition(health.poll(state: "connectionStateConnecting", now: 75) == .probe)
+        precondition(health.poll(state: "connectionStateConnecting", now: 105) == .probe)
+        precondition(health.poll(state: "connectionStateConnecting", now: 180) == .recover)
+        health.resetConnection()
+        precondition(health.poll(state: "connectionStateConnecting", now: 195) == .probe)
+        precondition(health.poll(state: "connectionStateWaitingForNetwork", now: 240) == .skip)
+        print("PASS: SOCKS5 probe interval, sustained stalls and restart cooldown")
+
         let connectingApp = ForegroundAppHarness(phase: .connecting, secondsInBackground: 60)
         await connectingApp.applicationDidBecomeActive()
         let recoveryCount = await connectingApp.telegram.count()
@@ -146,6 +237,123 @@ private enum ForegroundConnectionTests {
         precondition(loginSnapshot.closed == 0)
         print("PASS: healthy, updating, offline and unauthenticated clients are not restarted")
 
+        var throttle = TelegramTransportHealth()
+        precondition(throttle.allowRefresh(now: 0))
+        precondition(!throttle.allowRefresh(now: 19))
+        precondition(throttle.allowRefresh(now: 77), "A second stalled channel must recover after 77 seconds")
+        precondition(throttle.allowRefresh(now: 97))
+        precondition(!throttle.allowRefresh(now: 117))
+        precondition(throttle.allowRefresh(now: 120))
+        var videoThrottle = TelegramTransportHealth()
+        precondition(videoThrottle.allowRefresh(now: 0))
+        precondition(!videoThrottle.allowRefresh(now: 14, forVideoDownload: true))
+        for step in 1...6 {
+            precondition(videoThrottle.allowRefresh(now: Double(step * 15), forVideoDownload: true),
+                         "Video download refreshes must keep a 6-per-120s budget independent of list refreshes")
+        }
+        precondition(!videoThrottle.allowRefresh(now: 105, forVideoDownload: true))
+        precondition(videoThrottle.allowRefresh(now: 135, forVideoDownload: true))
+        var restart = SOCKS5ConnectionHealth()
+        restart.recordRecovery(now: 0)
+        precondition(!restart.canRestart(now: 77) && restart.canRestart(now: 120))
+        print("PASS: 77-second recurrence, rolling burst limit and separate restart cooldown")
+
+        let ready = ForegroundConnectionHarness(state: "connectionStateReady")
+        let transport = ready.original
+        transport.probeFailures = 1
+        try await ready.recoverConnectionAfterStandby()
+        precondition(transport.refreshCount == 0)
+        transport.probeFailures = 2
+        try await ready.recoverConnectionAfterStandby()
+        precondition(transport.refreshCount == 1 && transport.closeCount == 0)
+        transport.probeFailures = 2
+        try await ready.recoverConnectionAfterStandby()
+        precondition(transport.refreshCount == 1, "Do not reopen sockets during cooldown")
+
+        let unhealthy = await ready.transportHealth
+        precondition(unhealthy.displayState("connectionStateReady") == "connectionStateConnecting")
+        precondition(unhealthy.displayState("connectionStateWaitingForNetwork") == "connectionStateWaitingForNetwork")
+        try await ready.recoverConnectionAfterStandby()
+        let restoredHealth = await ready.transportHealth
+        precondition(restoredHealth.displayState("connectionStateReady") == "connectionStateReady")
+
+        let stuckConnecting = ForegroundConnectionHarness(state: "connectionStateConnecting")
+        await stuckConnecting.reconnectIfConnecting(reason: "socks_probe_connecting")
+        precondition(stuckConnecting.original.refreshCount == 1 && stuckConnecting.original.closeCount == 0)
+        await stuckConnecting.reconnectIfConnecting(reason: "proxy_selected")
+        precondition(stuckConnecting.original.refreshCount == 1, "Connecting refresh must still respect cooldown")
+        for state in ["connectionStateReady", "connectionStateUpdating", "connectionStateWaitingForNetwork"] {
+            let idle = ForegroundConnectionHarness(state: state)
+            await idle.reconnectIfConnecting(reason: "socks_probe_connecting")
+            precondition(idle.original.refreshCount == 0)
+        }
+        print("PASS: connecting transport refresh kicks stalled sockets in place and skips non-connecting states")
+
+        let cached = ForegroundConnectionHarness(state: "connectionStateReady")
+        let wrongAccount = await cached.cachedVideoList(in: 1, expectedAccountID: "other")
+        precondition(wrongAccount.isEmpty && cached.original.historyRequests == 0)
+        let local = await cached.cachedVideoList(in: 1, expectedAccountID: "original")
+        precondition(local.first?.messageID == 17 && cached.original.historyRequests == 1)
+        let storage = await cached.storageURL(for: "original")
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: storage.deletingLastPathComponent()) }
+        _ = try await cached.videos(in: 1)
+        let recent = await cached.cachedVideoList(in: 1, expectedAccountID: "original")
+        precondition(recent.first?.messageID == 42 && cached.original.historyRequests == 1)
+        await cached.dropMemoryCache()
+        let snapshot = await cached.cachedVideoList(in: 1, expectedAccountID: "original")
+        precondition(snapshot.first?.messageID == 42 && snapshot.first?.fileID == 0 && cached.original.historyRequests == 1)
+        let otherChat = await cached.cachedVideoList(in: 2, expectedAccountID: "original")
+        precondition(otherChat.isEmpty)
+        print("PASS: failed probe display, recovery, local history and account/channel isolation")
+
+        let list = ForegroundConnectionHarness(state: "connectionStateReady")
+        let videoClient = list.original
+        videoClient.searchFailures = 1
+        videoClient.probeFailures = 1
+        videoClient.documentTimeout = true
+        let recoveredPage = try await list.videos(in: 1)
+        precondition(videoClient.videoRequests == 2 && videoClient.refreshCount == 1)
+        precondition(recoveredPage.items.first?.messageID == 42 && recoveredPage.nextOffset == 0)
+        let slow = ForegroundConnectionHarness(state: "connectionStateReady")
+        let slowClient = slow.original
+        slowClient.waitForRefresh = true
+        slowClient.probeFailures = 1
+        slowClient.documentTimeout = true
+        var previewIDs: [Int64] = []
+        let partial = try await slow.videos(in: 1, offsetID: 0, query: "") { videos in
+            precondition(slowClient.documentRequests == 0, "The first page must display before document search")
+            previewIDs = videos.map(\.messageID)
+        }
+        precondition(previewIDs == [42] && partial.nextOffset == 0)
+        precondition(slowClient.refreshCount == 1 && slowClient.videoRequests == 1 && slowClient.documentRequests == 1)
+        let retained = await slow.cachedVideoList(in: 1, expectedAccountID: "original")
+        precondition(retained.first?.messageID == 42 && slowClient.historyRequests == 0)
+        print("PASS: early recovery keeps the original search, displays videos before document timeout and retains the partial page")
+        let failed = ForegroundConnectionHarness(state: "connectionStateReady")
+        let failedClient = failed.original
+        failedClient.searchFailures = 3
+        do { _ = try await failed.videos(in: 1); preconditionFailure("Timeout expected") }
+        catch let error as URLError { precondition(error.code == .timedOut) }
+        precondition(failedClient.videoRequests == 2 && failedClient.refreshCount == 0)
+        print("PASS: Ready probes, in-place refresh, cooldown, one list retry and partial results")
+
+        let playing = ForegroundConnectionHarness()
+        await playing.startVideo()
+        async let protect: Void = playing.recoverConnectionAfterStandby()
+        let shared = ForegroundConnectionHarness(state: "connectionStateReady")
+        let sharedClient = shared.original
+        sharedClient.waitForRefresh = true
+        sharedClient.probeFailures = 1
+        async let one = shared.videoSearch(in: 1, offsetID: 0, query: "", source: .video, expectedAccountID: "original")
+        async let two = shared.videoSearch(in: 1, offsetID: 0, query: "", source: .video, expectedAccountID: "original")
+        let pages = try await (one, two)
+        precondition(pages.0.items.count == 1 && pages.1.items.count == 1 && sharedClient.videoRequests == 1)
+        try await protect
+        let protected = await playing.snapshot()
+        precondition(protected.closed == 0)
+        print("PASS: shared searches, healthy probe avoids transport refresh, active video prevents client replacement")
+
         let recovering = ForegroundConnectionHarness()
         await recovering.acknowledgeClose()
         async let first: Void = recovering.recoverConnectionAfterStandby()
@@ -167,6 +375,14 @@ private enum ForegroundConnectionTests {
         let naturalSnapshot = await naturallyRecovered.snapshot()
         precondition(naturalSnapshot.closed == 0)
         print("PASS: automatic TDLib recovery during the grace period prevents a restart")
+
+        let rerouted = ForegroundConnectionHarness()
+        let rerouteTask = Task { try await rerouted.recoverConnectionAfterStandby() }
+        try await Task.sleep(for: .milliseconds(50))
+        await rerouted.changeRoute()
+        try await rerouteTask.value
+        let rerouteSnapshot = await rerouted.snapshot()
+        precondition(rerouteSnapshot.closed == 0)
 
         let switched = ForegroundConnectionHarness()
         let switchTask = Task { try await switched.recoverConnectionAfterStandby() }

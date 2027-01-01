@@ -171,9 +171,20 @@ actor TelegramService {
     private var videoPlaybackChoices: [String: (date: Foundation.Date, choice: VideoPlaybackChoice)] = [:]
     private var refreshedFileIDs: [String: Int] = [:]
     private var authorizationState: AuthorizationState?
+    private var proxyHealth = SOCKS5ConnectionHealth()
+    private var proxyHealthTask: Task<Void, Never>?
+    private let videoSearches = VideoSharedRequests<VideoPage>()
+    private let networkProbes = VideoSharedRequests<Void>()
+    private let choiceRequests = VideoSharedRequests<VideoPlaybackChoice>()
+    private var recentVideoPages: [(chatID: Int64, items: [VideoItem])] = []
+    private var transportHealth = TelegramTransportHealth()
     private var connectionState = "unknown" {
         didSet {
             guard connectionState != oldValue else { return }
+            if !["connectionStateConnecting", "connectionStateConnectingToProxy"].contains(connectionState) {
+                proxyHealth.resetConnection()
+            }
+            transportHealth.probeFailed = false
             for observer in connectionStateObservers.values { observer.yield(connectionState) }
         }
     }
@@ -286,6 +297,7 @@ actor TelegramService {
             guard enabled?.id == enabledID else {
                 throw ServiceError.telegram("TDLib did not apply the selected proxy.")
             }
+            self.proxyHealth.resetConnection()
             self.appliedProxy = target
             self.proxyClientID = client.id
             PlaybackDiagnostics.log("telegram_proxy_apply_complete client=\(client.id) enabled=\(enabled != nil) proxyID=\(enabledID ?? 0)")
@@ -344,22 +356,40 @@ actor TelegramService {
     func measureProxyLatency(_ value: TelegramProxyConfiguration) async throws -> Double {
         // TDLib can ping a specific route without changing the enabled proxy.
         let target: Proxy?
+        let appliedTarget: ConnectionProxy?
         let probeID = UUID()
         defer { pendingWebProbes[probeID] = nil }
         switch value.mode {
         case .direct:
             target = nil
+            appliedTarget = nil
         case .proxy:
             guard let proxy = value.fixedProxy else { throw ServiceError.noConnection }
             target = try ConnectionProxy.socks5(proxy).tdlibProxy()
+            appliedTarget = .socks5(proxy.normalized)
         case .web:
             guard let proxy = value.webProxy else { throw ServiceError.noConnection }
             target = try ConnectionProxy.web(proxy).tdlibProxy()
+            appliedTarget = .web(proxy.normalized)
             pendingWebProbes[probeID] = proxy.normalized
         case .automatic, .localNetwork:
             throw ServiceError.noConnection
         }
-        return try await pingTelegram(via: target, timeout: .seconds(10))
+        do {
+            let seconds = try await pingTelegram(via: target, timeout: .seconds(10))
+            PlaybackDiagnostics.log("telegram_latency mode=\(value.mode) seconds=\(seconds)")
+            if let client, appliedProxy == appliedTarget,
+               ["connectionStateConnecting", "connectionStateConnectingToProxy"].contains(connectionState) {
+                await refreshStalledTransport(
+                    clientID: client.id, revision: proxyHealth.revision, reason: "latency_probe_connecting"
+                )
+            }
+            return seconds
+        } catch {
+            // Never include proxy credentials or WEB secrets in probe logs.
+            PlaybackDiagnostics.log("telegram_latency_failed mode=\(value.mode) code=\((error as NSError).code) state=\(connectionState)")
+            throw error
+        }
     }
 
     private func pingConnectionProxy(_ proxy: Proxy) async throws -> Double {
@@ -913,6 +943,7 @@ actor TelegramService {
     }
 
     func setImportedMusicForeground(_ foreground: Bool) {
+        if !foreground { proxyHealth.resetConnection() }
         importedMusicIsForeground = foreground
         importedMusicWaitBudget?.setForeground(foreground, now: Foundation.Date())
         PlaybackDiagnostics.log("imported_music_foreground active=\(foreground) resolving=\(isResolvingImportedMusic)")
@@ -1430,65 +1461,155 @@ actor TelegramService {
         return chats
     }
 
-    func videos(in chatID: Int64, offsetID: Int64 = 0, query: String = "") async throws -> VideoPage {
-        let requestID = UUID()
-        let started = Foundation.Date()
-        // Record stages without logging search text or message contents.
-        PlaybackDiagnostics.log("video_list_start request=\(requestID) chat=\(chatID) offset=\(offsetID) queryLength=\(query.count)")
-        defer { PlaybackDiagnostics.log("video_list_end request=\(requestID) elapsed=\(Foundation.Date().timeIntervalSince(started))") }
-        do {
-            try Task.checkCancellation()
-            let client = try await requireReadyClient()
-            try Task.checkCancellation()
-            PlaybackDiagnostics.log("video_list_client_ready request=\(requestID) client=\(client.id) connection=\(connectionState)")
-            var pages: [VideoPage] = []
-            var isPartial = false
-            // Include videos sent as documents. Advance using raw message IDs even
-            // when a page contains only unrelated documents.
-            for filter in [SearchMessagesFilter.searchMessagesFilterVideo, .searchMessagesFilterDocument] {
-                try Task.checkCancellation()
-                let filterName = filter == .searchMessagesFilterVideo ? "video" : "document"
-                let searchStarted = Foundation.Date()
-                PlaybackDiagnostics.log("video_list_search_start request=\(requestID) filter=\(filterName) connection=\(connectionState) timeout=30")
-                // Do not race TDLib's async wrapper in a task group: its
-                // continuation ignores cancellation, so the group could hang.
-                do {
-                    let page = try await VideoListRequest<VideoPage>.run { completion in
-                        try client.searchChatMessages(
-                            chatId: chatID, filter: filter, fromMessageId: offsetID,
-                            limit: 30, offset: 0, query: query, senderId: nil, topicId: nil
-                        ) { result in
-                            completion(result.map { result in
-                                let messages = result.messages.filter { offsetID == 0 || $0.id < offsetID }
-                                return VideoPage(items: messages.compactMap(TelegramMapping.video(from:)), nextOffset: messages.map(\.id).min())
-                            })
-                            PlaybackDiagnostics.log("video_list_search_callback request=\(requestID) filter=\(filterName) elapsed=\(Foundation.Date().timeIntervalSince(searchStarted))")
-                        }
-                    }
-                    try Task.checkCancellation()
-                    PlaybackDiagnostics.log("video_list_search_complete request=\(requestID) filter=\(filterName) count=\(page.items.count) elapsed=\(Foundation.Date().timeIntervalSince(searchStarted))")
-                    pages.append(page)
-                } catch {
-                    try Task.checkCancellation()
-                    guard (error as? URLError)?.code == .timedOut,
-                          pages.contains(where: { !$0.items.isEmpty }) else { throw error }
-                    // A supplementary filter timing out must not discard the
-                    // videos already loaded successfully by the first filter.
-                    isPartial = true
-                    PlaybackDiagnostics.log("video_list_partial request=\(requestID) filter=\(filterName) retryOffset=\(offsetID)", error: error)
-                }
+    func cachedVideoList(in chatID: Int64, expectedAccountID: String) async -> [VideoItem] {
+        guard accountID == expectedAccountID, let client, !replacingSession,
+              case .authorizationStateReady? = authorizationState else { return [] }
+        if let cached = recentVideoPages.first(where: { $0.chatID == chatID }) { return cached.items }
+        let snapshot = videoSnapshot(chatID)
+        if !snapshot.isEmpty { return snapshot }
+        // Fall back to local history on first visit.
+        let items = try? await VideoListRequest<[VideoItem]>.run(timeout: .milliseconds(500)) { completion in
+            try client.getChatHistory(chatId: chatID, fromMessageId: 0, limit: 100, offset: 0, onlyLocal: true) { result in
+                completion(result.map { ($0.messages ?? []).compactMap(TelegramMapping.video(from:)) })
             }
-            let page = VideoPageMerge.merge(pages, retryOffset: isPartial ? offsetID : nil)
-            let next = page.nextOffset
-            PlaybackDiagnostics.log("video_list_complete request=\(requestID) count=\(page.items.count) nextOffset=\(next ?? 0)")
-            return page
-        } catch {
-            PlaybackDiagnostics.log("video_list_failed request=\(requestID) connection=\(connectionState)", error: error)
-            throw error
+        }
+        guard self.client?.id == client.id, accountID == expectedAccountID, !Task.isCancelled else { return [] }
+        return Array((items ?? []).filter { $0.chatID == chatID && ($0.duration <= 0 || $0.duration >= 300) }.prefix(30))
+    }
+
+    func videos(in chatID: Int64, offsetID: Int64 = 0, query: String = "") async throws -> VideoPage {
+        try await videos(in: chatID, offsetID: offsetID, query: query) { _ in }
+    }
+
+    private func videoSnapshot(_ chatID: Int64) -> [VideoItem] {
+        let url = storageURL(for: accountID).appendingPathComponent("video-list-\(chatID).json")
+        guard let data = try? Data(contentsOf: url),
+              let items = try? JSONDecoder().decode([VideoItem].self, from: data) else { return [] }
+        return items.filter { $0.chatID == chatID && $0.fileID == 0 }
+    }
+
+    private func rememberVideoPage(_ items: [VideoItem], chatID: Int64) {
+        recentVideoPages.removeAll { $0.chatID == chatID }
+        recentVideoPages.insert((chatID, Array(items.prefix(30))), at: 0)
+        if recentVideoPages.count > 20 { recentVideoPages.removeLast() }
+        // Display metadata only. Playback resolves the message on the current
+        // client. Account deletion also deletes these snapshots.
+        let url = storageURL(for: accountID).appendingPathComponent("video-list-\(chatID).json")
+        let snapshot = items.prefix(30).map { item in
+            var copy = item
+            copy.fileID = 0
+            copy.playbackClientID = nil
+            copy.remoteFileID = ""
+            copy.thumbnail = nil
+            copy.caption = String(item.title.prefix(160))
+            return copy
+        }
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        #if os(iOS)
+        try? data.write(to: url, options: [.atomic, .completeFileProtection])
+        #else
+        try? data.write(to: url, options: .atomic)
+        #endif
+    }
+
+    func videos(in chatID: Int64, offsetID: Int64, query: String,
+                onVideos: @MainActor @Sendable ([VideoItem]) -> Void) async throws -> VideoPage {
+        // Single-cursor callers still need the common boundary to avoid gaps.
+        let expected = accountID
+        let video = try await videoSearch(in: chatID, offsetID: offsetID, query: query, source: .video, expectedAccountID: expected)
+        let visible = VideoChannelCursor.combine([], video.items)
+        if offsetID == 0, !visible.isEmpty { await onVideos(visible) }
+        do {
+            let documents = try await videoSearch(in: chatID, offsetID: offsetID, query: query, source: .document, expectedAccountID: expected)
+            return VideoPageMerge.merge([video, documents])
+        } catch let error as URLError where error.code == .timedOut && !visible.isEmpty {
+            return VideoPageMerge.merge([video], retryOffset: offsetID)
         }
     }
 
+    func videoSearch(in chatID: Int64, offsetID: Int64, query: String, source: VideoListSource,
+                     expectedAccountID: String) async throws -> VideoPage {
+        try Task.checkCancellation()
+        guard accountID == expectedAccountID else { throw CancellationError() }
+        let clientID = try await requireReadyClient().id
+        let key = "\(clientID):\(chatID):\(source.rawValue):\(offsetID):\(query)"
+        let page = try await videoSearches.run(key) {
+            try await self.searchVideoPage(chatID: chatID, offsetID: offsetID, query: query, source: source,
+                                           clientID: clientID, expectedAccountID: expectedAccountID)
+        }
+        guard client?.id == clientID, accountID == expectedAccountID, !replacingSession else { throw CancellationError() }
+        if offsetID == 0, query.isEmpty {
+            // Replace only the refreshed source. A late document reply must not
+            // erase channel videos, and a failed refresh must keep its snapshot.
+            let previous = recentVideoPages.first { $0.chatID == chatID }?.items ?? videoSnapshot(chatID)
+            let retained = previous.filter { $0.isVideoDocument != (source == .document) }
+            rememberVideoPage(VideoChannelCursor.combine(retained, page.items), chatID: chatID)
+        }
+        return page
+    }
+
+    private func searchVideoPage(chatID: Int64, offsetID: Int64, query: String, source: VideoListSource,
+                                 clientID: Int32, expectedAccountID: String) async throws -> VideoPage {
+        guard let client, client.id == clientID, accountID == expectedAccountID else { throw CancellationError() }
+        let requestID = UUID()
+        let revision = proxyHealth.revision
+        let started = Foundation.Date()
+        PlaybackDiagnostics.log("video_list_start request=\(requestID) chat=\(chatID) filter=\(source.rawValue) offset=\(offsetID) queryLength=\(query.count)")
+        defer { PlaybackDiagnostics.log("video_list_end request=\(requestID) elapsed=\(Foundation.Date().timeIntervalSince(started))") }
+        // Only the primary search can initiate recovery. Keep the original
+        // callback alive during reconnection instead of discarding it at 10 s.
+        let probe = Task {
+            guard source == .video else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            if await networkProbeTimedOut(clientID: clientID, revision: revision) {
+                await refreshStalledTransport(clientID: clientID, revision: revision, reason: "video_list_probe")
+            }
+        }
+        defer { probe.cancel() }
+        for attempt in 0...1 {
+            try Task.checkCancellation()
+            guard self.client?.id == clientID, accountID == expectedAccountID else { throw CancellationError() }
+            do {
+                let page = try await VideoListRequest<VideoPage>.run(timeout: .seconds(source == .video ? 22 : 10)) { completion in
+                    try client.searchChatMessages(
+                        chatId: chatID, filter: source == .video ? .searchMessagesFilterVideo : .searchMessagesFilterDocument,
+                        fromMessageId: offsetID, limit: 30, offset: 0, query: query, senderId: nil, topicId: nil
+                    ) { result in
+                        completion(result.map { result in
+                            let messages = result.messages.filter { offsetID == 0 || $0.id < offsetID }
+                            return VideoPage(items: messages.compactMap(TelegramMapping.video(from:)), nextOffset: messages.map(\.id).min())
+                        })
+                    }
+                }
+                try Task.checkCancellation()
+                PlaybackDiagnostics.log("video_list_search_complete request=\(requestID) filter=\(source.rawValue) count=\(page.items.count) attempt=\(attempt)")
+                return page
+            } catch {
+                try Task.checkCancellation()
+                PlaybackDiagnostics.log("video_list_search_failed request=\(requestID) filter=\(source.rawValue) attempt=\(attempt)", error: error)
+                guard source == .video, attempt == 0, (error as? URLError)?.code == .timedOut,
+                      Foundation.Date().timeIntervalSince(started) < 10 else { throw error }
+                probe.cancel()
+                if await networkProbeTimedOut(clientID: clientID, revision: revision) {
+                    await refreshStalledTransport(clientID: clientID, revision: revision, reason: "video_list_probe")
+                }
+            }
+        }
+        throw URLError(.timedOut)
+    }
+
     func videoPlaybackChoice(for original: VideoItem, prefer1080p: Bool) async throws -> VideoPlaybackChoice {
+        let clientID = try await requireReadyClient().id
+        let expected = accountID
+        var choice = try await choiceRequests.run("\(clientID):\(original.id):\(prefer1080p)") {
+            try await self.resolveVideoChoice(original, prefer1080p: prefer1080p, clientID: clientID)
+        }
+        guard client?.id == clientID, accountID == expected else { throw CancellationError() }
+        choice.selected.playbackClientID = clientID
+        return choice
+    }
+
+    private func resolveVideoChoice(_ original: VideoItem, prefer1080p: Bool, clientID: Int32) async throws -> VideoPlaybackChoice {
         let requestID = UUID()
         let started = Foundation.Date()
         // Bound the whole lookup, including all comment pages, rather than
@@ -1498,6 +1619,7 @@ actor TelegramService {
         defer { PlaybackDiagnostics.log("video_choice_end request=\(requestID) elapsed=\(Foundation.Date().timeIntervalSince(started))") }
         try Task.checkCancellation()
         let client = try await requireReadyClient()
+        guard client.id == clientID else { throw CancellationError() }
         let lookupAccountID = accountID
         if prefer1080p, let cached = videoPlaybackChoices[original.id],
            Foundation.Date().timeIntervalSince(cached.date) < 60 {
@@ -1517,11 +1639,19 @@ actor TelegramService {
             throw error
         }
         try Task.checkCancellation()
-        guard accountID == lookupAccountID else { throw CancellationError() }
+        guard self.client?.id == clientID, accountID == lookupAccountID else { throw CancellationError() }
         guard let current else { throw ServiceError.incompleteDownload }
         PlaybackDiagnostics.log("video_choice_original_complete request=\(requestID) video=\(current.id) fileID=\(current.fileID) width=\(current.width) height=\(current.height) duration=\(current.duration) episode=\(current.episode ?? "none") is1080p=\(current.is1080p) hasComments=\(current.hasComments)")
         var choice = VideoPlaybackChoice(original: current, selected: current)
         guard prefer1080p, !current.is1080p else { return choice }
+        let revision = proxyHealth.revision
+        let probe = Task {
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            if await networkProbeTimedOut(clientID: clientID, revision: revision) {
+                await refreshStalledTransport(clientID: clientID, revision: revision, reason: "video_choice_probe")
+            }
+        }
+        defer { probe.cancel() }
         do {
             var lookup = VideoCommentLookup(original: current)
             PlaybackDiagnostics.log("video_comments_thread_start request=\(requestID) chat=\(current.chatID) message=\(current.messageID)")
@@ -1537,7 +1667,7 @@ actor TelegramService {
                 }
             }
             try Task.checkCancellation()
-            guard accountID == lookupAccountID else { throw CancellationError() }
+            guard self.client?.id == clientID, accountID == lookupAccountID else { throw CancellationError() }
             lookup.resolveThread(chatID: thread.chatId, messageID: thread.messageThreadId)
             PlaybackDiagnostics.log("video_comments_thread_complete request=\(requestID) chat=\(lookup.chatID) message=\(lookup.messageID)")
             var pageNumber = 0
@@ -1574,6 +1704,7 @@ actor TelegramService {
                     }
                 }
                 try Task.checkCancellation()
+                guard self.client?.id == clientID, accountID == lookupAccountID else { throw CancellationError() }
                 PlaybackDiagnostics.log("video_comments_page_complete request=\(requestID) videos=\(videos.items.count) nextOffset=\(videos.nextOffset ?? 0)")
                 for candidate in videos.items {
                     // Ask the existing matcher rather than maintaining separate
@@ -1590,7 +1721,7 @@ actor TelegramService {
             }
             // Share the metadata lookup between the list and playback. Never
             // cache access errors, so clicking a row can retry a failed lookup.
-            guard accountID == lookupAccountID else { throw CancellationError() }
+            guard self.client?.id == clientID, accountID == lookupAccountID else { throw CancellationError() }
             videoPlaybackChoices[current.id] = (Foundation.Date(), choice)
         } catch is CancellationError {
             PlaybackDiagnostics.log("video_comments_cancelled request=\(requestID)")
@@ -1605,7 +1736,9 @@ actor TelegramService {
     }
 
     func beginVideoPlayback(_ video: VideoItem, expectedAccountID: String) throws -> UUID {
-        guard accountID == expectedAccountID else { throw CancellationError() }
+        // The actor may have restarted between resolving a choice and opening it.
+        guard accountID == expectedAccountID, let client, video.playbackClientID == client.id,
+              video.fileID > 0 else { throw ServiceError.noConnection }
         guard !isClearingVideoBuffers else { throw ServiceError.videoBufferClearInProgress }
         let token = UUID()
         videoSessions[token] = video.fileID
@@ -1983,23 +2116,39 @@ actor TelegramService {
         guard videoSessions[session] == video.fileID else { throw CancellationError() }
         let count = min(Int64(length), video.size - offset)
         await fileDownloadGate.acquire(fileID: video.fileID, priority: .playback)
+        let revision = proxyHealth.revision
+        var refreshedTransport = false
         do {
-            for attempt in 0..<3 {
+            var attempt = 0
+            while attempt < (refreshedTransport ? 4 : 3) {
                 try Task.checkCancellation()
                 guard videoSessions[session] == video.fileID else { throw CancellationError() }
+                var needsReconnectWait = false
                 do {
                     var file = try await client.getFile(fileId: video.fileID)
-                    if let bytes = try await bufferedVideoBytes(file, offset: offset, length: count, client: client).data {
+                    let initial = try await bufferedVideoBytes(file, offset: offset, length: count, client: client)
+                    if let bytes = initial.data {
                         await fileDownloadGate.release(fileID: video.fileID)
                         return bytes
                     }
+                    try Task.checkCancellation()
+                    guard self.client?.id == client.id, videoSessions[session] == video.fileID else {
+                        throw CancellationError()
+                    }
                     let window = videoDownloadWindows[session]
-                    if attempt > 0 || !file.local.isDownloadingActive || window?.contains(offset: offset, length: count) != true {
-                        guard self.client?.id == client.id, videoSessions[session] == video.fileID else {
-                            throw CancellationError()
-                        }
+                    if attempt > 0 || window?.canReuse(offset: offset, length: count, downloadOffset: file.local.downloadOffset,
+                                                        active: file.local.isDownloadingActive) != true {
                         let next = VideoBufferWindow(offset: offset, fileSize: video.size)
-                        PlaybackDiagnostics.log("video_window_start fileID=\(video.fileID) offset=\(next.offset) length=\(next.length) attempt=\(attempt)")
+                        // Only cancel a superseded transfer while holding the file gate.
+                        // Nearby requests often share a window even after AVPlayer cancels a read.
+                        if file.local.isDownloadingActive, window != nil {
+                            PlaybackDiagnostics.log("video_window_replace fileID=\(video.fileID) downloadOffset=\(file.local.downloadOffset) next=\(next.offset)")
+                            _ = try await client.cancelDownloadFile(fileId: video.fileID, onlyIfPending: false)
+                            videoDownloadWindows[session] = nil
+                            try Task.checkCancellation()
+                            guard self.client?.id == client.id, videoSessions[session] == video.fileID else { throw CancellationError() }
+                        }
+                        PlaybackDiagnostics.log("video_window_start fileID=\(video.fileID) offset=\(next.offset) length=\(next.length) attempt=\(attempt) requested=\(offset) count=\(count) client=\(client.id)")
                         // Keep a bounded continuous transfer running. Waiting for
                         // synchronous:true here can hold the gate indefinitely.
                         unsettledVideoDownloads.insert(video.fileID)
@@ -2012,17 +2161,47 @@ actor TelegramService {
                         }
                         videoDownloadWindows[session] = next
                     }
-                    var progress = VideoDownloadProgress(now: ProcessInfo.processInfo.systemUptime)
+                    let started = ProcessInfo.processInfo.systemUptime
+                    let initialSize = file.local.downloadedSize
+                    var progress = VideoDownloadProgress(now: started, available: initial.available)
+                    var sampled = false
                     while true {
                         try Task.checkCancellation()
-                        guard videoSessions[session] == video.fileID else { throw CancellationError() }
+                        guard self.client?.id == client.id, videoSessions[session] == video.fileID else { throw CancellationError() }
                         let buffered = try await bufferedVideoBytes(file, offset: offset, length: count, client: client)
                         if let data = buffered.data {
                             PlaybackDiagnostics.log("video_range_complete fileID=\(video.fileID) offset=\(offset) length=\(count)")
                             await fileDownloadGate.release(fileID: video.fileID)
                             return data
                         }
-                        if progress.timedOut(available: buffered.available, now: ProcessInfo.processInfo.systemUptime) {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let local = file.local
+                        let matching = videoDownloadWindows[session]?.canReuse(offset: offset, length: count,
+                            downloadOffset: local.downloadOffset, active: local.isDownloadingActive) == true
+                        let stalled = progress.stalled(available: buffered.available, prefix: local.downloadedPrefixSize,
+                                                       matching: matching, attempt: attempt, now: now)
+                        if stalled || (!sampled && now - started >= 2) {
+                            sampled = true
+                            let event = stalled ? "video_range_stalled" : "video_range_waiting"
+                            let speed = Int64(Double(max(0, local.downloadedSize - initialSize)) / max(0.001, now - started))
+                            PlaybackDiagnostics.log("\(event) fileID=\(video.fileID) offset=\(offset) length=\(count) attempt=\(attempt) available=\(buffered.available) downloaded=\(local.downloadedSize) bytesPerSecond=\(speed) downloadOffset=\(local.downloadOffset) prefixSize=\(local.downloadedPrefixSize) active=\(local.isDownloadingActive) matching=\(matching) pathEmpty=\(local.path.isEmpty) state=\(connectionState) proxy=\(appliedProxy?.diagnosticName ?? "direct")")
+                            let loggedAttempt = attempt
+                            Task { await logVideoNetwork(client: client, fileID: video.fileID, offset: offset, attempt: loggedAttempt) }
+                        }
+                        if stalled {
+                            // A retry that gains no new bytes (even when part of the
+                            // requested range was already cached) indicates a half-open
+                            // media connection that needs an in-place socket refresh.
+                            if attempt >= 1, matching, !refreshedTransport,
+                               !progress.madeProgress, local.downloadedSize == initialSize,
+                               videoSessions[session] == video.fileID {
+                                _ = try? await client.cancelDownloadFile(fileId: video.fileID, onlyIfPending: false)
+                                videoDownloadWindows[session] = nil
+                                refreshedTransport = await refreshStalledTransport(
+                                    clientID: client.id, revision: revision, reason: "video_download"
+                                )
+                                needsReconnectWait = refreshedTransport
+                            }
                             throw URLError(.timedOut)
                         }
                         try await Task.sleep(for: .milliseconds(50))
@@ -2030,12 +2209,23 @@ actor TelegramService {
                     }
                 } catch is CancellationError { throw CancellationError() }
                 catch {
-                    guard videoSessions[session] == video.fileID else { throw CancellationError() }
+                    try Task.checkCancellation()
+                    guard self.client?.id == client.id, videoSessions[session] == video.fileID else { throw CancellationError() }
                     PlaybackDiagnostics.log("video_range_retry fileID=\(video.fileID) offset=\(offset) attempt=\(attempt)", error: error)
                     let timeout = (error as? URLError)?.code == .timedOut
-                    guard attempt < 2, timeout || isDownloadCancelled(error) || isIncompleteDownload(error) else { throw error }
+                    let maxAttempts = refreshedTransport ? 4 : 3
+                    guard attempt + 1 < maxAttempts,
+                          timeout || isDownloadCancelled(error) || isIncompleteDownload(error) else { throw error }
                     _ = try? await client.cancelDownloadFile(fileId: video.fileID, onlyIfPending: false)
-                    try await Task.sleep(for: .milliseconds(250))
+                    videoDownloadWindows[session] = nil
+                    if needsReconnectWait {
+                        try await waitForTransportReady(
+                            clientID: client.id, session: session, fileID: video.fileID, timeout: .seconds(6)
+                        )
+                    } else {
+                        try await Task.sleep(for: .milliseconds(250))
+                    }
+                    attempt += 1
                 }
             }
             throw ServiceError.incompleteDownload
@@ -2044,6 +2234,38 @@ actor TelegramService {
             if error is CancellationError { throw CancellationError() }
             throw readableDownloadError(error)
         }
+    }
+
+    private func waitForTransportReady(
+        clientID: Int32, session: UUID, fileID: Int, timeout: Duration
+    ) async throws {
+        // Give TDLib a brief moment to emit connectionStateConnecting after setNetworkType(nil).
+        try await Task.sleep(for: .milliseconds(350))
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while connectionState != "connectionStateReady", ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            guard self.client?.id == clientID, videoSessions[session] == fileID else { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    // These are per-client totals, not per-socket counters. Sample outside the
+    // download gate so a diagnostic query never delays the next seek.
+    private func logVideoNetwork(client: TDLibClient, fileID: Int, offset: Int64, attempt: Int) async {
+        guard self.client?.id == client.id else { return }
+        let proxies = try? await client.getProxies()
+        let enabled = proxies?.proxies.first(where: \.isEnabled)
+        let proxyID = proxies == nil ? "unknown" : String(enabled?.id ?? 0)
+        let stats = try? await client.getNetworkStatistics(onlyCurrent: true)
+        guard self.client?.id == client.id else { return }
+        var videoBytes: Int64 = 0
+        var documentBytes: Int64 = 0
+        for entry in stats?.entries ?? [] {
+            guard case let .networkStatisticsEntryFile(value) = entry else { continue }
+            if value.fileType == .fileTypeVideo { videoBytes += value.receivedBytes }
+            if value.fileType == .fileTypeDocument { documentBytes += value.receivedBytes }
+        }
+        PlaybackDiagnostics.log("video_network client=\(client.id) fileID=\(fileID) offset=\(offset) attempt=\(attempt) enabledProxyID=\(proxyID) statsAvailable=\(stats != nil) videoRx=\(videoBytes) documentRx=\(documentBytes)")
     }
 
     private func bufferedVideoBytes(
@@ -2328,7 +2550,7 @@ actor TelegramService {
                 guard isFileNotFound(error) || isIncompleteDownload(error),
                       let latestFileID = await refreshedFileID(for: track),
                       latestFileID != fileID else { throw error }
-                refreshedFileIDs[track.id] = latestFileID
+                refreshedFileIDs[track.telegramFileCacheKey] = latestFileID
                 data = try await downloadFile(fileID: latestFileID, offset: 0, limit: 0)
             }
             try FileManager.default.createDirectory(
@@ -2401,7 +2623,7 @@ actor TelegramService {
                 throw readableDownloadError(error)
             }
             PlaybackDiagnostics.log("telegram_refresh_file track=\(track.id) oldFileID=\(fileID) newFileID=\(latestFileID)")
-            refreshedFileIDs[track.id] = latestFileID
+            refreshedFileIDs[track.telegramFileCacheKey] = latestFileID
             do {
                 return try await downloadFile(
                     fileID: latestFileID,
@@ -2545,6 +2767,9 @@ actor TelegramService {
             }
         }
         proxyClientReady = false
+        refreshedFileIDs.removeAll()
+        recentVideoPages.removeAll()
+        videoPlaybackChoices.removeAll()
         client = created
         var initializationStage = "getAuthorizationState"
         do {
@@ -2676,22 +2901,82 @@ actor TelegramService {
         return account
     }
 
+    func checkSOCKS5Connection() {
+        guard proxyHealthTask == nil, importedMusicIsForeground, !isShuttingDown,
+              !replacingSession, !reconnectingClient, case .authorizationStateReady? = authorizationState,
+              case let .socks5(proxy)? = appliedProxy, desiredProxy == appliedProxy,
+              connectionProxyIsApplied(proxy), let clientID = client?.id else { return }
+        let action = proxyHealth.poll(state: connectionState, now: ProcessInfo.processInfo.systemUptime)
+        guard action != .skip else { return }
+        let revision = proxyHealth.revision
+        // Keep the LAN poll independent of TDLib latency and client shutdown.
+        proxyHealthTask = Task {
+            defer { proxyHealthTask = nil }
+            guard revision == proxyHealth.revision, client?.id == clientID, desiredProxy == appliedProxy else { return }
+            let probeSucceeded: Bool
+            do {
+                let seconds = try await pingTelegram(via: ConnectionProxy.socks5(proxy).tdlibProxy(), timeout: .seconds(10))
+                PlaybackDiagnostics.log("telegram_socks_probe client=\(clientID) seconds=\(seconds) state=\(connectionState)")
+                probeSucceeded = true
+            } catch {
+                PlaybackDiagnostics.log("telegram_socks_probe_failed client=\(clientID) code=\((error as NSError).code) state=\(connectionState)")
+                probeSucceeded = false
+            }
+            if revision == proxyHealth.revision {
+                if connectionState == "connectionStateReady" {
+                    // Probe the active TDLib client socket too: pingProxy uses a fresh
+                    // connection and can succeed even when existing sockets are half-open.
+                    if await networkProbeTimedOut(clientID: clientID, revision: revision),
+                       await networkProbeTimedOut(clientID: clientID, revision: revision) {
+                        await refreshStalledTransport(clientID: clientID, revision: revision, reason: "socks_probe")
+                    }
+                } else if probeSucceeded,
+                          ["connectionStateConnecting", "connectionStateConnectingToProxy"].contains(connectionState) {
+                    // A fresh probe reached Telegram through this SOCKS5 proxy while
+                    // TDLib's main connection is stuck connecting/backing off.
+                    await refreshStalledTransport(clientID: clientID, revision: revision, reason: "socks_probe_connecting")
+                }
+            }
+            // A fresh ping and the existing connection can disagree. Only a
+            // continuously stuck client warrants reopening the database.
+            guard action == .recover, revision == proxyHealth.revision,
+                  client?.id == clientID, desiredProxy == appliedProxy else { return }
+            do { try await recoverConnectionAfterStandby() }
+            catch { PlaybackDiagnostics.log("telegram_socks_reconnect_failed", error: error) }
+        }
+    }
+
     func recoverConnectionAfterStandby() async throws {
         guard !replacingSession, !reconnectingClient, closingClientID == nil,
               proxyClientReady, let previousClient = client,
-              case .authorizationStateReady? = authorizationState,
-              ["connectionStateConnecting", "connectionStateConnectingToProxy"].contains(connectionState) else { return }
+              case .authorizationStateReady? = authorizationState else { return }
+        if connectionState == "connectionStateReady" {
+            let revision = proxyHealth.revision
+            if await networkProbeTimedOut(clientID: previousClient.id, revision: revision),
+               await networkProbeTimedOut(clientID: previousClient.id, revision: revision) {
+                await refreshStalledTransport(clientID: previousClient.id, revision: revision, reason: "standby")
+            }
+            return
+        }
+        guard ["connectionStateConnecting", "connectionStateConnectingToProxy"].contains(connectionState) else { return }
         let expectedAccountID = accountID
         let expectedClientID = previousClient.id
+        let expectedRevision = proxyHealth.revision
         PlaybackDiagnostics.log("telegram_foreground_reconnect_grace client=\(expectedClientID) state=\(connectionState)")
         try await Task.sleep(for: .seconds(5))
         // TDLib may have recovered while we waited, or the user may have changed
         // accounts. Never disrupt a healthy/updating connection or a new client.
         guard !replacingSession, !reconnectingClient, closingClientID == nil,
+              importedMusicIsForeground, !isShuttingDown, case .authorizationStateReady? = authorizationState,
+              proxyHealth.revision == expectedRevision, desiredProxy == appliedProxy,
+              proxyHealth.canRestart(now: ProcessInfo.processInfo.systemUptime),
               accountID == expectedAccountID, client?.id == expectedClientID,
               ["connectionStateConnecting", "connectionStateConnectingToProxy"].contains(connectionState) else { return }
+        // TDLib numeric file IDs belong to the client that resolved them.
+        guard videoSessions.isEmpty, cacheUsers[expectedClientID] == nil else { return }
         reconnectingClient = true
         defer { reconnectingClient = false }
+        proxyHealth.recordRecovery(now: ProcessInfo.processInfo.systemUptime)
         closingClientID = expectedClientID
         stopCacheMaintenance()
         client = nil
@@ -2700,7 +2985,6 @@ actor TelegramService {
         await closeWebProxyCarriers(for: expectedClientID)
         PlaybackDiagnostics.log("telegram_foreground_reconnect_start client=\(expectedClientID)")
         // A close result acknowledges the request, not the end of database use.
-        // Keep media session handles: the reopened client uses the same database.
         do {
             _ = try await VideoListRequest<Void>.run(timeout: .seconds(5)) { completion in
                 try previousClient.close { result in completion(result.map { _ in () }) }
@@ -2723,6 +3007,76 @@ actor TelegramService {
         reconnectingClient = false
         let reopened = try await requireReadyClient()
         PlaybackDiagnostics.log("telegram_foreground_reconnect_reopened client=\(reopened.id) state=\(connectionState)")
+    }
+
+    // Keep the raw TDLib state for recovery decisions, but don't show a green
+    // check while requests through this client are timing out.
+    private func setNetworkProbeFailed(_ failed: Bool) {
+        guard transportHealth.probeFailed != failed else { return }
+        transportHealth.probeFailed = failed
+        for observer in connectionStateObservers.values {
+            observer.yield(transportHealth.displayState(connectionState))
+        }
+    }
+
+    // Unlike pingProxy, testNetwork sends a request through the current TDLib client.
+    private func networkProbeTimedOut(clientID: Int32, revision: Int) async -> Bool {
+        guard !Task.isCancelled, importedMusicIsForeground, let client, client.id == clientID,
+              connectionState == "connectionStateReady", proxyHealth.revision == revision,
+              desiredProxy == appliedProxy, !replacingSession, !isShuttingDown else { return false }
+        do {
+            try await networkProbes.run("\(clientID):\(revision)") {
+                try await VideoListRequest<Void>.run(timeout: .seconds(3)) { completion in
+                    try client.testNetwork { result in completion(result.map { _ in () }) }
+                }
+            }
+            guard self.client?.id == clientID, proxyHealth.revision == revision, !Task.isCancelled else { return false }
+            setNetworkProbeFailed(false)
+            PlaybackDiagnostics.log("telegram_network_probe_ready client=\(clientID)")
+            return false
+        } catch {
+            guard !Task.isCancelled, self.client?.id == clientID, proxyHealth.revision == revision else { return false }
+            setNetworkProbeFailed(true)
+            PlaybackDiagnostics.log("telegram_network_probe_failed client=\(clientID) code=\((error as NSError).code)")
+            return (error as? URLError)?.code == .timedOut
+        }
+    }
+
+    func reconnectIfConnecting(reason: String) async {
+        guard let client,
+              ["connectionStateConnecting", "connectionStateConnectingToProxy"].contains(connectionState) else { return }
+        await refreshStalledTransport(clientID: client.id, revision: proxyHealth.revision, reason: reason)
+    }
+
+    @discardableResult
+    private func refreshStalledTransport(clientID: Int32, revision: Int, reason: String) async -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        let refreshableStates = ["connectionStateReady", "connectionStateConnecting", "connectionStateConnectingToProxy"]
+        guard !Task.isCancelled, importedMusicIsForeground, !isShuttingDown, !replacingSession,
+              !reconnectingClient, closingClientID == nil, proxyClientReady, desiredProxy == appliedProxy,
+              case .authorizationStateReady? = authorizationState, let client, client.id == clientID,
+              proxyHealth.revision == revision, refreshableStates.contains(connectionState) else { return false }
+        // Do not interrupt an unrelated active transfer to recover a list query.
+        guard reason == "video_download" || (activeVideoSessions.isEmpty && cacheUsers[clientID] == nil) else {
+            PlaybackDiagnostics.log("telegram_transport_refresh_skipped reason=activeTransfer trigger=\(reason)")
+            return false
+        }
+        guard transportHealth.allowRefresh(now: now, forVideoDownload: reason == "video_download") else {
+            PlaybackDiagnostics.log("telegram_transport_refresh_skipped reason=rateLimit trigger=\(reason)")
+            return false
+        }
+        PlaybackDiagnostics.log("telegram_transport_refresh client=\(clientID) reason=\(reason)")
+        do {
+            // Reassert TDLib's default network type to reopen sockets in place.
+            // This preserves the enabled proxy, database, file IDs and playback sessions.
+            try await VideoListRequest<Void>.run(timeout: .seconds(3)) { completion in
+                try client.setNetworkType(type: nil) { result in completion(result.map { _ in () }) }
+            }
+            return true
+        } catch {
+            PlaybackDiagnostics.log("telegram_transport_refresh_failed client=\(clientID)", error: error)
+            return false
+        }
     }
 
     private func receiveClientUpdate(_ data: Data, from sourceID: Int32) async {
@@ -2750,7 +3104,7 @@ actor TelegramService {
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             connectionStateObservers[id] = continuation
             // Subscribe and send the initial value on the same actor to avoid gaps.
-            continuation.yield(connectionState)
+            continuation.yield(transportHealth.displayState(connectionState))
             continuation.onTermination = { @Sendable [weak self] _ in
                 Task { await self?.removeConnectionStateObserver(id) }
             }
@@ -3046,18 +3400,30 @@ actor TelegramService {
     }
 
     private func resolvedFileID(for track: Track) async -> Int? {
-        if let fileID = refreshedFileIDs[track.id] ?? TelegramMapping.fileID(from: track.documentID) {
+        if client != nil, let fileID = refreshedFileIDs[track.telegramFileCacheKey] { return fileID }
+        guard let client = try? await requireReadyClient() else { return nil }
+        // TDLib may reuse a persisted numeric ID for an unrelated file.
+        if let fileID = TelegramMapping.fileID(from: track.documentID),
+           let file = try? await client.getFile(fileId: fileID),
+           self.client?.id == client.id,
+           track.matchesTelegramFile(uniqueID: file.remote.uniqueId, size: file.size) {
+            refreshedFileIDs[track.telegramFileCacheKey] = fileID
             return fileID
         }
-        guard let fileID = await refreshedFileID(for: track) else { return nil }
-        refreshedFileIDs[track.id] = fileID
+        guard self.client?.id == client.id else { return nil }
+        PlaybackDiagnostics.log("telegram_file_revalidate track=\(track.id) client=\(client.id)")
+        guard let fileID = await refreshedFileID(for: track), self.client?.id == client.id else { return nil }
+        PlaybackDiagnostics.log("telegram_file_revalidated track=\(track.id) fileID=\(fileID) client=\(client.id)")
+        refreshedFileIDs[track.telegramFileCacheKey] = fileID
         return fileID
     }
 
     private func refreshedFileID(for track: Track) async -> Int? {
         guard let chatID = TelegramMapping.chatID(from: track.chatID),
               let client = try? await requireReadyClient(),
-              let latest = await currentTelegramTrack(for: track, in: chatID, client: client) else { return nil }
+              let latest = await currentTelegramTrack(for: track, in: chatID, client: client),
+              self.client?.id == client.id,
+              track.matchesTelegramFile(uniqueID: latest.remoteUniqueID ?? "", size: latest.size, fromMessage: true) else { return nil }
         return TelegramMapping.fileID(from: latest.documentID)
     }
 
@@ -3348,6 +3714,8 @@ actor TelegramService {
     }
 
     private func closeClient() async {
+        recentVideoPages.removeAll()
+        transportHealth = TelegramTransportHealth()
         connectionState = "unknown"
         stopCacheMaintenance()
         videoSessions.removeAll()

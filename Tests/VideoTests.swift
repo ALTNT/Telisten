@@ -2,6 +2,8 @@
 import Foundation
 
 private actor VideoReadProbe {
+    var reads = 0
+    func recordRead() { reads += 1 }
     var started = false
     var cancelled = false
     func begin() { started = true }
@@ -21,6 +23,13 @@ enum VideoTests {
     static func log(_ value: String) { FileHandle.standardOutput.write(Data((value + "\n").utf8)) }
 
     static func main() async throws {
+        var seeks = VideoSeekState()
+        let firstSeek = seeks.begin(20)
+        let secondSeek = seeks.begin((seeks.target ?? 10) + 10)
+        let lastSeek = seeks.begin((seeks.target ?? 10) + 10)
+        precondition(!seeks.finish(secondSeek) && !seeks.finish(firstSeek) && seeks.target == 40)
+        precondition(seeks.finish(lastSeek) && seeks.target == nil && !seeks.finish(lastSeek))
+        log("PASS: 20/30/40 second rapid seeks ignore stale and duplicate completions")
         precondition(VideoGestureTarget.doubleTapOffset(fraction: 0.1) == -10)
         precondition(VideoGestureTarget.doubleTapOffset(fraction: 0.5) == 0)
         precondition(VideoGestureTarget.doubleTapOffset(fraction: 0.9) == 10)
@@ -61,6 +70,17 @@ enum VideoTests {
 
         let videoPage = VideoPage(items: [item(100), item(90), item(80)], nextOffset: 80)
         let documentPage = VideoPage(items: [item(90), item(85)], nextOffset: 85)
+        var cursor = VideoChannelCursor()
+        cursor.accept(videoPage, from: .video)
+        cursor.failed.insert(.document)
+        precondition(cursor.pending == [.document] && cursor.offsets[.document] == 0 && cursor.available == [.video])
+        cursor.accept(documentPage, from: .document)
+        precondition(cursor.offsets[.video] == 80 && cursor.offsets[.document] == 85)
+        let combined = VideoChannelCursor.combine(videoPage.items, documentPage.items + [item(99, duration: 15)])
+        precondition(combined.map(\.messageID) == [100, 90, 85, 80])
+        cursor.accept(VideoPage(items: [], nextOffset: nil), from: .video)
+        precondition(cursor.pending == [.document])
+        log("PASS: independent video and document cursors, failed-source retry and stable sorted previews")
         let merged = VideoPageMerge.merge([videoPage, documentPage])
         precondition(merged.nextOffset == 85)
         precondition(merged.items.map(\.messageID) == [100, 90, 85])
@@ -219,6 +239,46 @@ enum VideoTests {
         let tail = VideoBufferWindow(offset: 3_999_999_999, fileSize: 4_000_000_000)
         precondition(tail.offset + tail.length == 4_000_000_000)
         precondition(tail.contains(offset: 3_999_999_999, length: 1))
+        // Replay the overlapping reads around the seek to 531.44 seconds.
+        let seek = VideoBufferWindow(offset: 782_893_056, fileSize: 1_886_165_737)
+        precondition(seek.canReuse(offset: 783_286_272, length: 65_536, downloadOffset: 782_237_696, active: true))
+        precondition(!seek.canReuse(offset: 783_286_272, length: 65_536, downloadOffset: 548_405_248, active: true))
+        precondition(!seek.canReuse(offset: 783_286_272, length: 65_536, downloadOffset: seek.offset, active: false))
+        precondition(!seek.canReuse(offset: 550_895_616, length: 65_536, downloadOffset: seek.offset, active: true))
+        var wrongWindow = VideoDownloadProgress(now: 0)
+        precondition(!wrongWindow.stalled(available: 0, prefix: 0, matching: false, attempt: 0, now: 0))
+        precondition(wrongWindow.stalled(available: 0, prefix: 1024, matching: false, attempt: 0, now: 2))
+        var frozen = VideoDownloadProgress(now: 0)
+        precondition(!frozen.stalled(available: 0, prefix: 1024, matching: true, attempt: 0, now: 0))
+        precondition(frozen.stalled(available: 0, prefix: 1024, matching: true, attempt: 0, now: 6))
+        var slow = VideoDownloadProgress(now: 0)
+        for step in 0...4 {
+            precondition(!slow.stalled(available: 0, prefix: Int64(step * 1024), matching: true, attempt: 0, now: Double(step * 5)))
+        }
+        precondition(slow.stalled(available: 0, prefix: 4096, matching: true, attempt: 0, now: 35))
+        var retry = VideoDownloadProgress(now: 0)
+        precondition(!retry.stalled(available: 0, prefix: 0, matching: true, attempt: 1, now: 6))
+        precondition(retry.stalled(available: 0, prefix: 0, matching: true, attempt: 1, now: 7))
+        var slowRetry = VideoDownloadProgress(now: 0)
+        precondition(!slowRetry.stalled(available: 0, prefix: 0, matching: true, attempt: 1, now: 0))
+        precondition(!slowRetry.stalled(available: 0, prefix: 512, matching: true, attempt: 1, now: 7))
+        var finalRetry = VideoDownloadProgress(now: 0)
+        precondition(!finalRetry.stalled(available: 0, prefix: 0, matching: true, attempt: 2, now: 7))
+        precondition(finalRetry.stalled(available: 0, prefix: 0, matching: true, attempt: 2, now: 15))
+        // Pre-existing partial bytes at the requested offset must not count as new progress.
+        var partialFrozen = VideoDownloadProgress(now: 0, available: 196_608)
+        precondition(!partialFrozen.stalled(available: 196_608, prefix: 196_608, matching: true, attempt: 0, now: 5))
+        precondition(partialFrozen.stalled(available: 196_608, prefix: 196_608, matching: true, attempt: 0, now: 6))
+        precondition(!partialFrozen.madeProgress)
+        var partialRetry = VideoDownloadProgress(now: 0, available: 196_608)
+        precondition(!partialRetry.stalled(available: 196_608, prefix: 196_608, matching: true, attempt: 1, now: 6))
+        precondition(partialRetry.stalled(available: 196_608, prefix: 196_608, matching: true, attempt: 1, now: 7))
+        precondition(!partialRetry.madeProgress)
+        var partialAdvancing = VideoDownloadProgress(now: 0, available: 196_608)
+        precondition(!partialAdvancing.stalled(available: 196_608, prefix: 196_608, matching: true, attempt: 1, now: 1))
+        precondition(!partialAdvancing.stalled(available: 204_800, prefix: 204_800, matching: true, attempt: 1, now: 7))
+        precondition(partialAdvancing.madeProgress)
+        log("PASS: seek window reuse, wrong offset, frozen window, partial baseline, slow prefix and retry grace")
         var stalled = VideoDownloadProgress(now: 100)
         precondition(!stalled.timedOut(available: 0, now: 114))
         precondition(stalled.timedOut(available: 0, now: 115))
@@ -233,6 +293,32 @@ enum VideoTests {
 
         // A ready two-byte header must not wait for a speculative 512 KB
         // audio-prefetch block elsewhere in the file.
+        let headerProbe = VideoReadProbe()
+        let header = StreamingAudioResource(fileSize: 16 * 1_024 * 1_024, mimeType: "video/mp4") { _, length in
+            await headerProbe.recordRead()
+            return Data(repeating: 42, count: Int(length))
+        }
+        for length in [2, 2, 65536, 65536] {
+            let result = try await header.bytes(at: 0, length: length)
+            precondition(result.count == length)
+        }
+        let reads = await headerProbe.reads
+        precondition(reads == 2)
+        // 64 KiB header rereads across 0..7 MiB (112 chunks) must all stay cached within the 8 MiB budget.
+        let largeHeaderProbe = VideoReadProbe()
+        let largeHeader = StreamingAudioResource(fileSize: 16 * 1_024 * 1_024, mimeType: "video/mp4") { _, length in
+            await largeHeaderProbe.recordRead()
+            return Data(repeating: 7, count: Int(length))
+        }
+        for _ in 0..<2 {
+            for index in 0..<112 {
+                let chunk = try await largeHeader.bytes(at: Int64(index) * 65_536, length: 65_536)
+                precondition(chunk.count == 65_536)
+            }
+        }
+        let largeHeaderReads = await largeHeaderProbe.reads
+        precondition(largeHeaderReads == 112)
+        log("PASS: repeated MP4 header reads reuse matching lengths across full 8 MiB budget")
         let exactRead = StreamingAudioResource(fileSize: 8 * 1_024 * 1_024, mimeType: "video/mp4") { offset, length in
             precondition(offset == 4_000_000 && length == 2)
             return Data([1, 2])

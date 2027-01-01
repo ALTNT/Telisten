@@ -84,6 +84,7 @@ private actor ImportedResolverHarness {
     var accountID = "one"
     var isResolvingImportedMusic = false
     var importedMusicIsForeground = true
+    var proxyHealth = SOCKS5ConnectionHealth()
     var importedMusicWaitBudget: ImportedMusicWaitBudget?
     var importedMusicRetryAfter: [String: Date] = [:]
     let client: ImportedTestClient
@@ -319,6 +320,10 @@ private enum ImportedPlaybackTests {
         await unavailableModel.importedPlaybackTask?.value
         precondition(unavailableModel.player.track == track && unavailableModel.playingImportedEntryID == entry.id)
         let resolver = ImportedResolverHarness(track: track)
+        await resolver.setImportedMusicForeground(false)
+        let revision = await resolver.proxyHealth.revision
+        precondition(revision == 1)
+        await resolver.setImportedMusicForeground(true)
         let config = SearchBotConfig(botName: "TestMusicBot")
         do {
             _ = try await resolver.resolveImportedMusic(entry, using: config)

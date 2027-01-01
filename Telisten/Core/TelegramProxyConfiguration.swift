@@ -159,3 +159,71 @@ struct WiFiProxyNetworkState {
         return self.ssid
     }
 }
+
+struct SOCKS5ConnectionHealth {
+    enum Action { case skip, probe, recover }
+    private(set) var revision = 0
+    private var connectingSince: TimeInterval?
+    private var lastProbe: TimeInterval?
+    private var lastRecovery: TimeInterval?
+
+    mutating func resetConnection() {
+        revision += 1
+        connectingSince = nil
+        lastProbe = nil
+    }
+
+    func canRestart(now: TimeInterval) -> Bool {
+        now - (lastRecovery ?? -.infinity) >= 120
+    }
+
+    mutating func recordRecovery(now: TimeInterval) {
+        resetConnection()
+        lastRecovery = now
+    }
+
+    mutating func poll(state: String, now: TimeInterval) -> Action {
+        switch state {
+        case "connectionStateReady":
+            // A failed independent ping must never tear down a ready client.
+            guard now - (lastProbe ?? -.infinity) >= 60 else { return .skip }
+            lastProbe = now
+            return .probe
+        case "connectionStateConnecting", "connectionStateConnectingToProxy":
+            if connectingSince == nil { connectingSince = now }
+            lastProbe = now
+            guard now - (connectingSince ?? now) >= 30,
+                  canRestart(now: now) else { return .probe }
+            return .recover
+        default:
+            return .skip
+        }
+    }
+}
+
+// Socket refreshes keep the database open. Limit bursts independently of client restarts.
+struct TelegramTransportHealth {
+    private var refreshes: [TimeInterval] = []
+    private var videoRefreshes: [TimeInterval] = []
+    var probeFailed = false
+
+    func displayState(_ state: String) -> String {
+        probeFailed && state == "connectionStateReady" ? "connectionStateConnecting" : state
+    }
+
+    mutating func allowRefresh(now: TimeInterval, forVideoDownload: Bool = false) -> Bool {
+        refreshes.removeAll { now - $0 >= 120 }
+        videoRefreshes.removeAll { now - $0 >= 120 }
+        let lastAny = max(refreshes.last ?? -.infinity, videoRefreshes.last ?? -.infinity)
+        if forVideoDownload {
+            // Active video streams on unstable SOCKS5 proxies drop media sockets
+            // more frequently than control RPCs. Keep a separate burst budget.
+            guard videoRefreshes.count < 6, now - lastAny >= 15 else { return false }
+            videoRefreshes.append(now)
+            return true
+        }
+        guard refreshes.count < 3, now - lastAny >= 20 else { return false }
+        refreshes.append(now)
+        return true
+    }
+}

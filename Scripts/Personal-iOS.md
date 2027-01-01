@@ -151,3 +151,17 @@ tail -f "$HOME/Library/Application Support/Telisten/Personal/renew.log"  # 实�
 - **`Telisten is not installed`**。自动任务不会重新安装已删除的应用。确认需要恢复时手动执行 `install AL14`。
 - **Xcode 复用旧描述文件**。免费描述文件的有效期从签发时起算，重新编译不一定延长有效期。脚本会重试，不能保证到期前一定续上。若临近到期仍失败，请用 Xcode 检查 Accounts、Signing & Capabilities、开发证书和钥匙串授权。修复后运行 `install`，再看 `status` 的日期是否延后。无需删除旧 App 或全局描述文件。参见 [Apple Personal Team 限制](https://developer.apple.com/help/account/basics/about-your-developer-account)。
 - **终端成功，定时任务失败**。检查 macOS 登录项中的后台运行权限、日志、项目目录访问权限及钥匙串弹窗。若换了 Xcode 或项目路径，请重新启用任务。
+
+## 使用LiveContainer安装
+
+编译并安装：
+
+./Scripts/install-livecontainer.py AL14
+
+跳过编译，直接安装已有 IPA：
+
+./Scripts/install-livecontainer.py AL14 --skip-build
+
+无需连接 Xcode，扫码安装：
+
+./Scripts/install-livecontainer.py --qr --skip-build

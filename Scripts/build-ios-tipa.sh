@@ -2,12 +2,13 @@
 set -euo pipefail
 
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-tmp_root=${TELISTEN_TMP_ROOT:-/private/tmp/TelistenTmp}
-build_root=${TELISTEN_BUILD_ROOT:-/private/tmp/TelistenBuild}
-source_packages_dir=${TELISTEN_SWIFT_PACKAGES:-/private/tmp/TelistenSwiftPackages}
-tipa_work_dir=${TELISTEN_TIPA_WORK_DIR:-/private/tmp/TelistenTipa}
-framework_zip=${TELISTEN_FRAMEWORK_ZIP:-/private/tmp/TDLibFramework.zip}
-build_log=${TELISTEN_BUILD_LOG:-/private/tmp/Telisten-iOS-16.3-build.log}
+cache_root=$(/usr/bin/python3 "$project_dir/Scripts/build_cache.py")
+tmp_root=${TELISTEN_TMP_ROOT:-$cache_root/TelistenTmp}
+build_root=${TELISTEN_BUILD_ROOT:-$cache_root/TelistenBuild}
+source_packages_dir=${TELISTEN_SWIFT_PACKAGES:-$cache_root/TelistenSwiftPackages}
+tipa_work_dir=${TELISTEN_TIPA_WORK_DIR:-$cache_root/TelistenTipa}
+framework_zip=${TELISTEN_FRAMEWORK_ZIP:-$cache_root/TDLibFramework.zip}
+build_log=${TELISTEN_BUILD_LOG:-$cache_root/Telisten-iOS-16.3-build.log}
 framework_url='https://github.com/Swiftgram/TDLibFramework/releases/download/1.8.69-6126ecae/TDLibFramework.zip'
 framework_sha256='97c34692d08d1bde70e73c97d2ac6afae1c0009416018509c78a7d939ebdc00c'
 framework_artifacts_dir="$source_packages_dir/artifacts/tdlibframework/TDLibFramework"
@@ -55,6 +56,7 @@ xcodebuild \
   -configuration Release \
   -sdk iphoneos18.2 \
   -clonedSourcePackagesDirPath "$source_packages_dir" \
+  MODULE_CACHE_DIR="$build_root/ModuleCache.noindex" \
   SYMROOT="$build_root/Products" \
   OBJROOT="$build_root/Intermediates" \
   TELISTEN_IOS_BUNDLE_ID="$tipa_bundle_id" \

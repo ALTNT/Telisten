@@ -41,6 +41,8 @@ final class VideoPlaybackModel: ObservableObject {
     private var stallObservers = Set<AnyCancellable>()
     private var stalled = false
     private var playbackRate: Float = 1
+    private var seekState = VideoSeekState()
+    private var seekTask: Task<Void, Never>?
 
     init(service: TelegramService, original: VideoItem, accountID: String) {
         self.service = service
@@ -54,6 +56,8 @@ final class VideoPlaybackModel: ObservableObject {
                 guard let self else { return }
                 let status = self.player.timeControlStatus
                 let reason = self.player.reasonForWaitingToPlay?.rawValue ?? "none"
+                // Pauses while positioning do not change the user's play intent.
+                guard self.seekState.target == nil else { return }
                 if status == .playing {
                     if self.waitingForVideo {
                         self.wantsPlayback = true
@@ -234,7 +238,7 @@ final class VideoPlaybackModel: ObservableObject {
             self.isBuffering = self.wantsPlayback && (waiting || self.stalled)
             if waiting {
                 self.player.pause()
-            } else if self.wantsPlayback && !self.stalled {
+            } else if self.wantsPlayback && !self.stalled && self.seekState.target == nil {
                 self.player.play()
             } else {
                 self.resumeIfBuffered()
@@ -324,7 +328,7 @@ final class VideoPlaybackModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, self.generation == requestID, self.wantsPlayback,
-                      !self.isLoading, self.player.timeControlStatus != .playing
+                      !self.isLoading, self.seekState.target == nil, self.player.timeControlStatus != .playing
                         || self.player.currentItem?.isPlaybackBufferEmpty == true else { return }
                 self.stalled = true
                 self.isBuffering = true
@@ -342,7 +346,7 @@ final class VideoPlaybackModel: ObservableObject {
     }
 
     private func resumeIfBuffered() {
-        guard stalled, wantsPlayback, !waitingForVideo, player.timeControlStatus == .paused,
+        guard stalled, wantsPlayback, seekState.target == nil, !waitingForVideo, player.timeControlStatus == .paused,
               let item = player.currentItem, item.status == .readyToPlay else { return }
         let time = item.currentTime()
         let end = item.loadedTimeRanges.map(\.timeRangeValue).first { $0.containsTime(time) }?.end
@@ -377,7 +381,7 @@ final class VideoPlaybackModel: ObservableObject {
     private func updatePlaybackActivity() {
         guard !isLoading, let session else { return }
         // AVKit controls can pause or resume AVPlayer directly.
-        let active = (waitingForVideo && wantsPlayback) || stalled || player.timeControlStatus != .paused
+        let active = ((waitingForVideo || seekState.target != nil) && wantsPlayback) || stalled || player.timeControlStatus != .paused
         let service = service
         playbackActivityTask?.cancel()
         playbackActivityTask = Task { await service.setVideoPlaybackActive(active, session: session) }
@@ -393,6 +397,61 @@ final class VideoPlaybackModel: ObservableObject {
     }
 
     #if os(iOS)
+    var seekPosition: Double { seekState.target ?? player.currentTime().seconds }
+
+    func resumeVideo() {
+        wantsPlayback = true
+        if seekState.target != nil {
+            // A play tap during a paused seek belongs to the pending target.
+            isBuffering = true
+            updatePlaybackActivity()
+        } else {
+            player.play()
+        }
+    }
+
+    func seekVideo(to target: Double) {
+        guard !isLoading, let item = player.currentItem, item.status == .readyToPlay,
+              target.isFinite, item.duration.seconds.isFinite else { return }
+        let request = seekState.begin(target)
+        seekTask?.cancel()
+        item.cancelPendingSeeks()
+        stalled = false
+        isBuffering = wantsPlayback
+        player.pause()
+        updatePlaybackActivity()
+        PlaybackDiagnostics.log("video_seek_start target=\(target) play=\(wantsPlayback)")
+        // Let rapid taps settle before asking the resource loader to move
+        // the download window. Never cancel unrelated AVPlayer reads here.
+        seekTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            guard let self, let current = self.player.currentItem else { return }
+            let time = CMTime(seconds: target, preferredTimescale: 600)
+            let finished = await self.player.seek(to: time)
+            guard !Task.isCancelled, self.player.currentItem === current, self.seekState.finish(request) else { return }
+            self.seekTask = nil
+            let position = current.currentTime()
+            let end = current.loadedTimeRanges.map(\.timeRangeValue).first { $0.containsTime(position) }?.end
+            let buffered = max(0, (end?.seconds ?? position.seconds) - position.seconds)
+            PlaybackDiagnostics.log("video_seek_complete target=\(target) finished=\(finished) time=\(position.seconds) buffered=\(buffered) empty=\(current.isPlaybackBufferEmpty) play=\(self.wantsPlayback)")
+            self.isBuffering = false
+            if finished, self.wantsPlayback, position < current.duration, current.status == .readyToPlay {
+                // A seek from a stall inherits rate zero. Restart explicitly,
+                // but honor a pause or background transition during the seek.
+                if self.waitingForVideo {
+                    self.isBuffering = true
+                } else {
+                    // Request frames even when the seek finished on an empty
+                    // buffer. KVO can resume a stall without a second notification.
+                    self.stalled = current.isPlaybackBufferEmpty
+                    self.isBuffering = self.stalled
+                    self.player.playImmediately(atRate: self.playbackRate)
+                }
+            }
+            self.updatePlaybackActivity()
+        }
+    }
+
     func setVideoSpeed(_ rate: Float) {
         // Keep the chosen speed across pauses, buffering and episode switches.
         playbackRate = rate
@@ -412,6 +471,12 @@ final class VideoPlaybackModel: ObservableObject {
     }
 
     func stop() {
+        seekTask?.cancel()
+        seekTask = nil
+        if seekState.target != nil {
+            seekState = VideoSeekState()
+            player.currentItem?.cancelPendingSeeks()
+        }
         PlaybackDiagnostics.log("video_stop time=\(player.currentTime().seconds)")
         stalled = false
         isBuffering = false

@@ -97,6 +97,16 @@ private actor TDLibClient {
 }
 private actor SyncValidationHarness {
     private let client = TDLibClient()
+    // The fixture has no eviction worker, but every document read must release its cache use.
+    private(set) var cacheUsers = 0
+    private func beginCacheUse(_ client: TDLibClient) async throws {
+        guard self.client === client else { throw CancellationError() }
+        cacheUsers += 1
+    }
+    private func endCacheUse(_ client: TDLibClient) {
+        precondition(self.client === client && cacheUsers > 0)
+        cacheUsers -= 1
+    }
     func documentClient() -> TDLibClient { client }
     private func requireReadyClient() async throws -> TDLibClient { client }
     private func checkImportedSyncAccount(_ expected: String, client: TDLibClient) throws {
@@ -361,6 +371,8 @@ private enum ImportedSyncTransportTests {
         let documentPull = try await validator.pullFavoriteSync(chatID: 123, after: 10, ownerID: 42, expectedAccountID: "one")
         let pages = await documentClient.requestedPages
         let downloads = await documentClient.downloadedFiles
+        let cacheUsers = await validator.cacheUsers
+        precondition(cacheUsers == 0)
         precondition(documentPull.records == favoriteUploads[0].records + decoded.records && documentPull.lastMessageID == 95)
         precondition(pages == [0, 90, 80] && downloads == [41],
                      "Read past unrelated and empty pages without using them to advance the favorite cursor")

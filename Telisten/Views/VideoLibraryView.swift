@@ -211,8 +211,12 @@ private struct VideoChannelView: View {
     @State private var checkingVideoIDs: Set<String> = []
     @State private var commentLookupGeneration = UUID()
     @State private var items: [VideoItem] = []
+    @State private var visibleIDs: Set<String> = []
+    @State private var loadedQuery: String?
+    @State private var pageGeneration = UUID()
+    @State private var cursor = VideoChannelCursor()
+    @State private var pageTask: Task<Void, Never>?
     @State private var query = ""
-    @State private var nextOffset: Int64?
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var selectedVideo: VideoItem?
@@ -249,16 +253,18 @@ private struct VideoChannelView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .onAppear { visibleIDs.insert(video.id) }
+                .onDisappear { visibleIDs.remove(video.id) }
             }
             if isLoading { ProgressView() }
-            if let errorMessage {
+            if let errorMessage, !isLoading, loadedQuery == query {
                 Text(errorMessage).foregroundStyle(.red)
-                Button("Retry") { Task { await load(reset: items.isEmpty && nextOffset == nil) } }
+                Button("Retry") { pageTask = Task { await load(reset: false) } }
             }
-            if nextOffset != nil, !isLoading {
-                Button("Load more") { Task { await load(reset: false) } }
+            if !cursor.available.isEmpty, !isLoading, loadedQuery == query {
+                Button("Load more") { pageTask = Task { await loadMore() } }
             }
-            if items.isEmpty, nextOffset == nil, !isLoading, errorMessage == nil {
+            if items.isEmpty, cursor.pending.isEmpty, !isLoading, errorMessage == nil {
                 Text("No videos found.").foregroundStyle(.secondary)
             }
         }
@@ -267,9 +273,11 @@ private struct VideoChannelView: View {
             ToolbarItem(placement: .primaryAction) { VideoConnectionStatusView(service: service) }
         }
         .searchable(text: $query)
+        .onDisappear { pageTask?.cancel() }
         .task(id: query) {
+            pageTask?.cancel()
             // Cancel old searches before replacing the channel's results.
-            do { try await Task.sleep(for: .milliseconds(300)) }
+            do { if !query.isEmpty { try await Task.sleep(for: .milliseconds(300)) } }
             catch { return }
             await load(reset: true)
         }
@@ -279,13 +287,13 @@ private struct VideoChannelView: View {
             commentLookupGeneration = requestID
             checkingVideoIDs = []
             defer { if commentLookupGeneration == requestID { checkingVideoIDs = [] } }
-            guard prefer1080p else { return }
-            let pending = items.filter { !$0.is1080p && choices[$0.id] == nil && !failedLookups.contains($0.id) }
+            guard prefer1080p, !isLoading, selectedVideo == nil, loadedQuery == query else { return }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            let pending = items.filter { visibleIDs.contains($0.id) && !$0.is1080p && choices[$0.id] == nil && !failedLookups.contains($0.id) }
             let service = service
-            // Keep four metadata lookups in flight. A slow post must not block
-            // every following episode, or start requests for the whole channel.
+            // Limit speculative comment traffic to visible rows.
             await withTaskGroup(of: (String, VideoPlaybackChoice?).self) { group in
-                var nextIndex = min(4, pending.count)
+                var nextIndex = min(2, pending.count)
                 for video in pending.prefix(nextIndex) {
                     checkingVideoIDs.insert(video.id)
                     group.addTask {
@@ -328,7 +336,7 @@ private struct VideoChannelView: View {
     }
 
     private var commentLookupKey: String {
-        "\(prefer1080p):" + items.map(\.id).joined(separator: ",")
+        "\(pageGeneration):\(prefer1080p):\(isLoading):\(selectedVideo != nil):\(query):" + visibleIDs.sorted().joined(separator: ",")
     }
 
     @ViewBuilder private func videoSource(_ video: VideoItem, choice: VideoPlaybackChoice?) -> some View {
@@ -369,41 +377,87 @@ private struct VideoChannelView: View {
     }
 
     private func load(reset: Bool) async {
-        if !reset, isLoading { return }
+        await loadPage(reset: reset, advancing: false)
+    }
+
+    private func loadMore() async {
+        await loadPage(reset: false, advancing: true)
+    }
+
+    private func loadPage(reset: Bool, advancing: Bool) async {
+        guard !Task.isCancelled, reset || loadedQuery == query else { return }
+        let requestedQuery = query
+        if isLoading && loadedQuery == requestedQuery { return }
         let requestID = UUID()
         generation = requestID
-        if reset {
+        if loadedQuery != requestedQuery {
             items = []
             choices = [:]
             failedLookups = []
-            nextOffset = nil
+            loadedQuery = requestedQuery
+        }
+        if reset {
+            cursor = VideoChannelCursor()
+            pageGeneration = requestID
         }
         isLoading = true
-        errorMessage = nil
-        PlaybackDiagnostics.log("video_channel_load_start request=\(requestID) chat=\(chat.peerID) reset=\(reset)")
-        do {
-            let requestedOffset = reset ? 0 : nextOffset ?? 0
-            let page = try await service.videos(in: chat.peerID, offsetID: requestedOffset, query: query)
-            try Task.checkCancellation()
-            guard generation == requestID else { return }
-            var seen = Set(items.map(\.id))
-            // Video documents can have no duration. Keep them and use the raw page cursor.
-            items.append(contentsOf: page.items.filter { video in
-                (video.duration <= 0 || video.duration >= 5 * 60) && seen.insert(video.id).inserted
-            })
-            nextOffset = page.nextOffset
-            if page.nextOffset == requestedOffset {
-                errorMessage = localizedUI("Some videos loaded, but the document search timed out. Retry to load the remaining videos.")
+        if !advancing { errorMessage = nil }
+        defer { if generation == requestID { isLoading = false } }
+        let chatID = chat.peerID
+        let service = service
+        let accountID = accountID
+        PlaybackDiagnostics.log("video_channel_load_start request=\(requestID) chat=\(chatID) reset=\(reset)")
+        if reset, requestedQuery.isEmpty, items.isEmpty {
+            let cached = await service.cachedVideoList(in: chatID, expectedAccountID: accountID)
+            guard !Task.isCancelled, generation == requestID, query == requestedQuery else { return }
+            if !cached.isEmpty {
+                items = cached
+                PlaybackDiagnostics.log("video_channel_cache_hit chat=\(chatID) count=\(cached.count)")
             }
-            PlaybackDiagnostics.log("video_channel_load_complete request=\(requestID) count=\(items.count)")
-        } catch is CancellationError {
-            PlaybackDiagnostics.log("video_channel_load_cancelled request=\(requestID)")
         }
-        catch {
-            PlaybackDiagnostics.log("video_channel_load_failed request=\(requestID)", error: error)
-            if generation == requestID { errorMessage = UserFacingError.message(for: error) }
+        // Each filter owns its cursor and replaces only its own cached rows.
+        // Publish as results arrive, including document-only channels.
+        var documentTimedOut = false
+        await withTaskGroup(of: (VideoListSource, Result<VideoPage, Error>).self) { group in
+            let offsets = cursor.offsets
+            for source in (advancing ? cursor.available : cursor.pending) {
+                guard let offset = offsets[source] else { continue }
+                group.addTask {
+                    do {
+                        let page = try await service.videoSearch(in: chatID, offsetID: offset, query: requestedQuery,
+                                                                 source: source, expectedAccountID: accountID)
+                        return (source, .success(page))
+                    } catch { return (source, .failure(error)) }
+                }
+            }
+            for await (source, result) in group {
+                guard !Task.isCancelled, generation == requestID, query == requestedQuery else {
+                    group.cancelAll()
+                    return
+                }
+                switch result {
+                case .success(let page):
+                    if offsets[source] == 0 {
+                        items.removeAll { $0.isVideoDocument == (source == .document) }
+                        choices = choices.filter { id, _ in items.contains { $0.id == id } }
+                        failedLookups.formIntersection(items.map(\.id))
+                    }
+                    items = VideoChannelCursor.combine(items, page.items)
+                    cursor.accept(page, from: source)
+                    PlaybackDiagnostics.log("video_channel_preview request=\(requestID) filter=\(source.rawValue) count=\(items.count)")
+                case .failure(let error):
+                    if source == .document { documentTimedOut = (error as? URLError)?.code == .timedOut }
+                    cursor.failed.insert(source)
+                    errorMessage = UserFacingError.message(for: error)
+                    PlaybackDiagnostics.log("video_channel_load_failed request=\(requestID) filter=\(source.rawValue)", error: error)
+                }
+            }
         }
-        if generation == requestID { isLoading = false }
+        guard !Task.isCancelled, generation == requestID, query == requestedQuery else { return }
+        if cursor.failed == [.document], !items.isEmpty, documentTimedOut {
+            errorMessage = localizedUI("Some videos loaded, but the document search timed out. Retry to load the remaining videos.")
+        }
+        PlaybackDiagnostics.log("video_channel_load_complete request=\(requestID) count=\(items.count)")
     }
 }
 
@@ -756,7 +810,7 @@ private struct VideoPlaybackView: View {
         TimelineView(.periodic(from: .now, by: 0.5)) { _ in
             let duration = playback.player.currentItem?.duration.seconds ?? 0
             let end = duration.isFinite && duration > 0 ? duration : 0
-            let time = controls.scrubbing ?? playback.player.currentTime().seconds
+            let time = controls.scrubbing ?? playback.seekPosition
             let position = time.isFinite ? min(end, max(0, time)) : 0
             HStack(spacing: 10) {
                 Text(DisplayFormat.duration(position))
@@ -1167,7 +1221,7 @@ private final class IOSVideoControls: NSObject, ObservableObject, @preconcurrenc
             if let item = playback.player.currentItem, item.currentTime() >= item.duration {
                 playback.player.seek(to: .zero)
             }
-            playback.player.play()
+            playback.resumeVideo()
         }
         show()
     }
@@ -1203,10 +1257,10 @@ private final class IOSVideoControls: NSObject, ObservableObject, @preconcurrenc
     }
 
     func seek(_ seconds: Double) {
-        guard let player = surface?.playback.player, let item = player.currentItem,
+        guard let playback = surface?.playback, let item = playback.player.currentItem,
               item.status == .readyToPlay, seconds.isFinite, item.duration.seconds.isFinite else { return }
         let target = min(item.duration.seconds, max(0, seconds))
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        playback.seekVideo(to: target)
         flash(DisplayFormat.duration(target))
         interaction += 1
     }
@@ -1276,7 +1330,7 @@ private final class IOSVideoSurface: UIView {
         let fraction = gesture.location(in: self).x / max(1, bounds.width)
         let offset = VideoGestureTarget.doubleTapOffset(fraction: fraction)
         if offset == 0 { controls.togglePlayback() }
-        else { controls.seek(playback.player.currentTime().seconds + offset) }
+        else { controls.seek(playback.seekPosition + offset) }
     }
 
     @objc private func hold(_ gesture: UILongPressGestureRecognizer) {
@@ -1295,8 +1349,8 @@ private final class IOSVideoSurface: UIView {
         if gesture.state == .began {
             guard !controls.locked, let screen = window?.screen else { return }
             if abs(delta.x) > abs(delta.y) {
-                guard playback.player.currentTime().seconds.isFinite else { return }
-                drag = .time(playback.player.currentTime().seconds)
+                guard playback.seekPosition.isFinite else { return }
+                drag = .time(playback.seekPosition)
             } else if gesture.location(in: self).x < bounds.midX {
                 drag = .brightness(screen.brightness)
             } else {

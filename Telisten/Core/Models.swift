@@ -172,6 +172,18 @@ struct Track: Identifiable, Codable, Hashable, Sendable {
     var artworkPreview: Data? = nil
     var remoteUniqueID: String? = nil
 
+    var telegramFileCacheKey: String {
+        if let remoteUniqueID, !remoteUniqueID.isEmpty { return "remote:\(remoteUniqueID)" }
+        return "message:\(chatID):\(messageID):\(documentID)"
+    }
+
+    func matchesTelegramFile(uniqueID: String, size: Int64, fromMessage: Bool = false) -> Bool {
+        if self.size > 0, size > 0, self.size != size { return false }
+        if let remoteUniqueID, !remoteUniqueID.isEmpty { return remoteUniqueID == uniqueID }
+        // Legacy records without a stable ID must resolve through their source.
+        return fromMessage
+    }
+
     var displayTitle: String {
         title.isEmpty ? fileName.deletingPathExtension : title
     }

@@ -112,6 +112,25 @@ enum OfflineLyricsTests {
             precondition(parsed.isSynced && parsed.lines.count == 2)
             precondition(parsed.lines[0].text == "Embedded first line")
         }
+        // Metadata-only FLAC with a final Vorbis block and no audio frames.
+        let flacURL = directory.appending(path: "comments.flac")
+        let streamInfo = try Data(contentsOf: fixtures.appending(path: "timed.flac")).prefix(42)
+        var comments = Data([0, 0, 0, 0, 2, 0, 0, 0])
+        for field in ["UNSYNCEDLYRICS=Plain", "SyNcEdLyRiCs=[00:01.00]歌词=A"] {
+            comments.append(contentsOf: [UInt8(field.utf8.count), 0, 0, 0])
+            comments.append(contentsOf: field.utf8)
+        }
+        let prefix = streamInfo + Data([0x84, 0, 0, UInt8(comments.count)])
+        try (prefix + comments).write(to: flacURL)
+        let selected = await EmbeddedLyricsReader.read(from: flacURL)
+        precondition(selected == "[00:01.00]歌词=A")
+        try (prefix + comments.dropLast()).write(to: flacURL)
+        let truncated = await EmbeddedLyricsReader.read(from: flacURL)
+        precondition(truncated == nil)
+        comments.replaceSubrange(8..<12, with: [255, 255, 255, 255])
+        try (prefix + comments).write(to: flacURL)
+        let invalidLength = await EmbeddedLyricsReader.read(from: flacURL)
+        precondition(invalidLength == nil)
         // FFmpeg emits lyrics in a TXXX tag; also exercise a standard ID3 USLT frame.
         let usltURL = directory.appending(path: "standard-uslt.mp3")
         let mp3 = try Data(contentsOf: fixtures.appending(path: "timed.mp3"))

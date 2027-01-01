@@ -22,9 +22,62 @@ enum EmbeddedLyricsReader {
                 if isLyrics, let text = try? await item.load(.stringValue) { candidates.append(text) }
             }
         }
-        return candidates.filter { !LRCParser.lines(from: $0).lines.isEmpty }
-            .sorted { LRCParser.lines(from: $0).isSynced && !LRCParser.lines(from: $1).isSynced }
-            .first
+        if let lyrics = preferredLyrics(candidates) { return lyrics }
+        return try? flacLyrics(from: url)
+    }
+
+    private static func preferredLyrics(_ candidates: [String]) -> String? {
+        var plain: String?
+        for text in candidates {
+            let parsed = LRCParser.lines(from: text)
+            if parsed.isSynced { return text }
+            if plain == nil, !parsed.lines.isEmpty { plain = text }
+        }
+        return plain
+    }
+
+    private static func flacLyrics(from url: URL) throws -> String? {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        guard try file.read(upToCount: 4) == Data("fLaC".utf8) else { return nil }
+        // FLAC uses a 24-bit big-endian block length. Skip artwork and padding
+        // without loading them, and never scan past the last metadata block.
+        while !Task.isCancelled, let header = try file.read(upToCount: 4), header.count == 4 {
+            let length = header.dropFirst().reduce(0) { ($0 << 8) | Int($1) }
+            if header[0] & 0x7f == 4 {
+                guard let block = try file.read(upToCount: length), block.count == length else { return nil }
+                return vorbisLyrics(block)
+            }
+            if header[0] & 0x80 != 0 { break }
+            try file.seek(toOffset: file.offset() + UInt64(length))
+        }
+        return nil
+    }
+
+    private static func vorbisLyrics(_ block: Data) -> String? {
+        // Vorbis strings are length-prefixed in little endian, including the vendor.
+        var bytes = block[...]
+        func number() -> Int? {
+            guard bytes.count >= 4 else { return nil }
+            defer { bytes = bytes.dropFirst(4) }
+            return bytes.prefix(4).reversed().reduce(0) { ($0 << 8) | Int($1) }
+        }
+        func field() -> Data? {
+            guard let length = number(), length <= bytes.count else { return nil }
+            defer { bytes = bytes.dropFirst(length) }
+            return bytes.prefix(length)
+        }
+        guard field() != nil, let count = number(), count <= bytes.count / 4 else { return nil }
+        var candidates: [String] = []
+        for _ in 0..<count {
+            guard let entry = field() else { return nil }
+            guard let separator = entry.firstIndex(of: 0x3d),
+                  let key = String(data: entry[..<separator], encoding: .ascii),
+                  isLyricsKey(key.uppercased()),
+                  let text = String(data: entry[(separator + 1)...], encoding: .utf8) else { continue }
+            candidates.append(text)
+        }
+        return preferredLyrics(candidates)
     }
 
     private static func isLyricsKey(_ key: String) -> Bool {

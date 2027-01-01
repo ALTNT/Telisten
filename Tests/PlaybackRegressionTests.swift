@@ -16,6 +16,16 @@ enum PlaybackRegressionTests {
         player.onFinished = { completions += 1 }
         let first = track(id: 1)
         let second = track(id: 2)
+        var saved = first
+        saved.remoteUniqueID = "song"
+        var reused = first
+        reused.remoteUniqueID = "other"
+        precondition(saved.telegramFileCacheKey != reused.telegramFileCacheKey)
+        precondition(!saved.matchesTelegramFile(uniqueID: "other", size: saved.size))
+        precondition(!saved.matchesTelegramFile(uniqueID: "song", size: 6564))
+        precondition(saved.matchesTelegramFile(uniqueID: "song", size: saved.size))
+        precondition(!first.matchesTelegramFile(uniqueID: "", size: first.size))
+        precondition(first.matchesTelegramFile(uniqueID: "", size: first.size, fromMessage: true))
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("playback-\(UUID()).wav")
         defer { try? FileManager.default.removeItem(at: url) }
         let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!

@@ -34,7 +34,8 @@ build_key=$({
 } | shasum -a 256 | cut -c 1-16)
 build_dir="$work_root/$build_key"
 binary="$build_dir/TDLibFramework"
-mkdir -p "$build_dir"
+mkdir -p "$build_dir" "$work_root/tmp"
+export TMPDIR="$work_root/tmp"
 export MACOSX_DEPLOYMENT_TARGET="$minimum_os"
 export ZERO_AR_DATE=1
 export LC_ALL=C

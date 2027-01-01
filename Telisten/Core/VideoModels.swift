@@ -58,6 +58,74 @@ final class VideoListRequest<Value: Sendable>: @unchecked Sendable {
     }
 }
 
+// Each caller owns a subscription. Leaving a channel cancels the underlying
+// work only when no other view or player still needs the result.
+actor VideoSharedRequests<Value: Sendable> {
+    private struct Entry {
+        let task: Task<Value, Error>
+        var subscribers: Set<UUID>
+    }
+    private var entries: [String: Entry] = [:]
+
+    func run(_ key: String, operation: @escaping @Sendable () async throws -> Value) async throws -> Value {
+        try Task.checkCancellation()
+        let id = UUID()
+        let task: Task<Value, Error>
+        if let entry = entries[key] {
+            task = entry.task
+            entries[key]?.subscribers.insert(id)
+        } else {
+            task = Task { try await operation() }
+            entries[key] = Entry(task: task, subscribers: [id])
+        }
+        let result = await withTaskCancellationHandler {
+            await task.result
+        } onCancel: {
+            Task { await self.unsubscribe(key, id) }
+        }
+        // A second probe must start fresh even if another subscriber has
+        // not resumed yet. A cancelled, replaced entry has different IDs.
+        if entries[key]?.subscribers.contains(id) == true { entries[key] = nil }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
+    private func unsubscribe(_ key: String, _ id: UUID) {
+        guard entries[key]?.subscribers.remove(id) != nil, entries[key]?.subscribers.isEmpty == true else { return }
+        entries.removeValue(forKey: key)?.task.cancel()
+    }
+}
+
+enum VideoListSource: String, Sendable, CaseIterable {
+    case video, document
+}
+
+struct VideoChannelCursor: Sendable {
+    // Zero starts a search. Removing a source means its history is exhausted.
+    var offsets: [VideoListSource: Int64] = [.video: 0, .document: 0]
+    var failed: Set<VideoListSource> = []
+
+    var pending: [VideoListSource] {
+        VideoListSource.allCases.filter { offsets[$0] != nil && (failed.isEmpty || failed.contains($0)) }
+    }
+
+    var available: [VideoListSource] {
+        VideoListSource.allCases.filter { offsets[$0] != nil && !failed.contains($0) }
+    }
+
+    mutating func accept(_ page: VideoPage, from source: VideoListSource) {
+        offsets[source] = page.nextOffset
+        failed.remove(source)
+    }
+
+    static func combine(_ items: [VideoItem], _ additions: [VideoItem]) -> [VideoItem] {
+        var seen = Set<String>()
+        return (additions + items).filter {
+            ($0.duration <= 0 || $0.duration >= 300) && seen.insert($0.id).inserted
+        }.sorted { $0.messageID > $1.messageID }
+    }
+}
+
 struct VideoFolder: Identifiable, Hashable, Sendable {
     var id: Int
     var title: String
@@ -77,7 +145,7 @@ struct VideoBufferInventory: Sendable {
     var unlistedBytes: Int64
 }
 
-struct VideoItem: Identifiable, Hashable, Sendable {
+struct VideoItem: Identifiable, Hashable, Sendable, Codable {
     var id: String { "\(chatID):\(messageID)" }
     var chatID: Int64
     var messageID: Int64
@@ -95,6 +163,7 @@ struct VideoItem: Identifiable, Hashable, Sendable {
     var date: Date? = nil
     var remoteFileID: String = ""
     var isVideoDocument = false
+    var playbackClientID: Int32? = nil
 
     var title: String {
         let line = caption.split(separator: "\n").first.map(String.init) ?? ""
@@ -269,6 +338,11 @@ struct VideoBufferWindow {
         length = min(Self.capacity, max(0, fileSize - self.offset))
     }
 
+    // A cancelled AVPlayer request can leave a different TDLib transfer active.
+    func canReuse(offset: Int64, length: Int64, downloadOffset: Int64, active: Bool) -> Bool {
+        active && downloadOffset == self.offset && contains(offset: offset, length: length)
+    }
+
     func contains(offset: Int64, length: Int64) -> Bool {
         offset >= self.offset && length >= 0 && offset <= self.offset + self.length
             && length <= self.offset + self.length - offset
@@ -289,6 +363,27 @@ enum VideoGestureTarget {
     }
 }
 
+// AVPlayer can report the previous time until a seek finishes. Accumulate
+// taps against the requested position and ignore superseded completions.
+struct VideoSeekState {
+    private(set) var target: Double?
+    private var requestID: UUID?
+
+    mutating func begin(_ seconds: Double) -> UUID {
+        let id = UUID()
+        target = seconds
+        requestID = id
+        return id
+    }
+
+    mutating func finish(_ id: UUID) -> Bool {
+        guard requestID == id else { return false }
+        target = nil
+        requestID = nil
+        return true
+    }
+}
+
 enum VideoStallRecovery {
     static func canResume(empty: Bool, likelyToKeepUp: Bool, buffered: Double, remaining: Double, rate: Float) -> Bool {
         // Only count contiguous data at the playhead. A short final segment
@@ -302,11 +397,38 @@ enum VideoStallRecovery {
 struct VideoDownloadProgress {
     private let started: TimeInterval
     private var lastProgress: TimeInterval
-    private var available: Int64 = 0
+    private var available: Int64
 
-    init(now: TimeInterval) {
+    init(now: TimeInterval, available: Int64 = 0) {
         started = now
         lastProgress = now
+        self.available = max(0, available)
+    }
+
+    private var prefix: Int64?
+    private(set) var advanced = false
+    private var mismatchSince: TimeInterval?
+
+    var madeProgress: Bool { advanced }
+
+    mutating func stalled(available: Int64, prefix: Int64, matching: Bool, attempt: Int, now: TimeInterval) -> Bool {
+        if matching {
+            mismatchSince = nil
+            // An aligned window can still be filling the gap before the requested byte.
+            if let previous = self.prefix, prefix > previous {
+                lastProgress = now
+                advanced = true
+            }
+            self.prefix = prefix
+        } else {
+            if mismatchSince == nil { mismatchSince = now }
+            if now - (mismatchSince ?? now) >= 2 { return true }
+        }
+        if available > self.available { advanced = true }
+        // Bound the second completely idle window too. Any progress or a
+        // final attempt after transport recovery keeps the full grace period.
+        let idleLimit: TimeInterval = attempt == 0 ? 6 : 7
+        return timedOut(available: available, now: now) || (attempt < 2 && matching && !advanced && now - started >= idleLimit)
     }
 
     mutating func timedOut(available: Int64, now: TimeInterval) -> Bool {

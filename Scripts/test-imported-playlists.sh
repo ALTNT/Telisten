@@ -1,9 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-test_directory=$(mktemp -d "${TMPDIR:-/tmp}/telisten-import-build.XXXXXX")
+. Scripts/swift-test-cache.sh
+test_directory=$(mktemp -d "$TMPDIR/telisten-import-build.XXXXXX")
 trap 'rm -rf "$test_directory"' EXIT
-xcrun swiftc -module-cache-path "$test_directory/module-cache" -swift-version 6 -parse-as-library \
+xcrun swiftc -module-cache-path "$module_cache" -swift-version 6 -parse-as-library \
   Telisten/Core/Models.swift Telisten/Core/ImportedPlaylist.swift Telisten/Core/ImportedPlaylistSync.swift \
   Telisten/Storage/ImportedPlaylistStore.swift Tests/ImportedPlaylistTests.swift \
   -o "$test_directory/import-tests"
@@ -25,12 +26,13 @@ start = telegram.index("    func setImportedMusicForeground(")
 end = telegram.index("    func searchBotChat(", start)
 Path(sys.argv[1]).write_text(fixture.replace("    // IMPORTED_RESOLVER_METHOD", telegram[start:end]))
 PY
-xcrun swiftc -module-cache-path "$test_directory/module-cache" -swift-version 6 -parse-as-library \
+xcrun swiftc -module-cache-path "$module_cache" -swift-version 6 -parse-as-library \
   Telisten/Core/Models.swift Telisten/Core/ImportedPlaylist.swift Telisten/Core/ImportedPlaylistSync.swift \
+  Telisten/Core/TelegramProxyConfiguration.swift \
   Telisten/Core/Formatting.swift Telisten/Storage/ImportedPlaylistStore.swift "$test_directory/playback-tests.swift" \
   -o "$test_directory/playback-tests"
 "$test_directory/playback-tests"
-xcrun swiftc -module-cache-path "$test_directory/module-cache" -swift-version 6 -parse-as-library \
+xcrun swiftc -module-cache-path "$module_cache" -swift-version 6 -parse-as-library \
   Telisten/Core/Models.swift Telisten/Core/ImportedPlaylist.swift Telisten/Core/ImportedPlaylistSync.swift \
   Telisten/Storage/ImportedPlaylistStore.swift Tests/ImportedPlaylistSyncTests.swift \
   -o "$test_directory/sync-tests"
@@ -61,7 +63,7 @@ end = app.index("    // Keep the visible library and its outbox", start)
 fixture = fixture.replace("    // FAVORITE_SYNC_METHODS", app[start:end])
 Path(sys.argv[1]).write_text(fixture)
 PY
-xcrun swiftc -module-cache-path "$test_directory/module-cache" -swift-version 6 -parse-as-library \
+xcrun swiftc -module-cache-path "$module_cache" -swift-version 6 -parse-as-library \
   Telisten/Core/Models.swift Telisten/Core/ImportedPlaylist.swift Telisten/Core/ImportedPlaylistSync.swift \
   Telisten/Storage/ImportedPlaylistStore.swift "$test_directory/sync-transport-tests.swift" \
   -o "$test_directory/sync-transport-tests"

@@ -2602,7 +2602,7 @@ final class AppModel: ObservableObject {
         guard !Task.isCancelled, player.track?.id == track.id else { return nil }
         if cachedIDs.remove(track.id) != nil {
             if downloads[track.id]?.isCached == true {
-                downloads[track.id] = .none
+                downloads[track.id] = DownloadStatus.none
             }
             if selected == .downloads { tracks.removeAll { $0.id == track.id } }
             Task { [weak self] in await self?.refreshCacheUsage() }

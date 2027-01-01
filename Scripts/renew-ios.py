@@ -84,6 +84,8 @@ def report(device, result, message):
 def failure_message(error):
     # Device errors may include private identifiers. Keep details in the local log.
     detail = str(error)
+    if "共享编译缓存不可用" in detail:
+        return "请手动挂载共享盘并检查缓存镜像，下一次检查时会重试续签。"
     if "reused the old profile" in detail:
         return "Xcode 仍在使用旧描述文件，有效期未延长。下次检查会重试。"
     if "not installed" in detail:
@@ -206,7 +208,8 @@ def build(udid, expected_team):
     # Settings and build must agree on the app location used by devicectl.
     cache = build_cache.cache_root()
     if cache:
-        command.extend(["-derivedDataPath", str(cache / "iOS")])
+        packages = os.environ.get("TELISTEN_SWIFT_PACKAGES") or str(cache / "TelistenSwiftPackages")
+        command.extend(["-derivedDataPath", str(cache / "iOS"), "-clonedSourcePackagesDirPath", packages])
     settings = json.loads(run(*command, "-showBuildSettings", "-json", timeout=180))
     target = next(item["buildSettings"] for item in settings if item["target"] == "Telisten-iOS")
     if target["PRODUCT_BUNDLE_IDENTIFIER"] != BUNDLE or target["CONFIGURATION"] != "Personal":
@@ -294,6 +297,8 @@ def mac_running():
 
 
 def refresh_mac_profiles():
+    # Report an unavailable share before the build script redirects errors to its log.
+    build_cache.cache_root()
     # launchd does not normally include Homebrew's cmake in PATH.
     env = os.environ.copy()
     env["PATH"] = env.get("PATH", os.defpath) + ":/opt/homebrew/bin:/usr/local/bin"

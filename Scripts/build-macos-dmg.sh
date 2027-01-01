@@ -8,7 +8,7 @@ build_root=${TELISTEN_MAC_BUILD_ROOT:-$cache_root/TelistenMacBuild}
 source_packages_dir=${TELISTEN_SWIFT_PACKAGES:-$cache_root/TelistenSwiftPackages}
 dmg_work_dir=${TELISTEN_MAC_DMG_WORK_DIR:-$cache_root/TelistenMacDmg}
 framework_zip=${TELISTEN_FRAMEWORK_ZIP:-$cache_root/TDLibFramework.zip}
-build_log=${TELISTEN_MAC_BUILD_LOG:-/private/tmp/Telisten-macOS-13.0-build.log}
+build_log=${TELISTEN_MAC_BUILD_LOG:-$cache_root/Telisten-macOS-13.0-build.log}
 code_signing_allowed=${TELISTEN_CODE_SIGNING_ALLOWED:-YES}
 allow_provisioning_updates=${TELISTEN_ALLOW_PROVISIONING_UPDATES:-YES}
 minimum_os='13.0'
@@ -25,7 +25,7 @@ if [ "$#" -eq 1 ] && [ "$1" = "--fast" ]; then
   architectures_to_build=$(uname -m)
   only_active_arch=YES
   build_root="$build_root/Fast"
-  build_log=${TELISTEN_MAC_BUILD_LOG:-/private/tmp/Telisten-macOS-fast-build.log}
+  build_log=${TELISTEN_MAC_BUILD_LOG:-$cache_root/Telisten-macOS-fast-build.log}
 elif [ "$#" -ne 0 ]; then
   echo "Usage: $0 [--fast]" >&2
   exit 1
@@ -76,7 +76,7 @@ if [ "$configuration" = Release ] || [ ! -f "$source_packages_dir/workspace-stat
   fi
 
   xcodebuild -resolvePackageDependencies \
-    -project Telisten.xcodeproj -scheme Telisten-macOS \
+    -project Telisten.xcodeproj -scheme Telisten-macOS -derivedDataPath "$build_root/DerivedData" \
     -clonedSourcePackagesDirPath "$source_packages_dir" \
     -onlyUsePackageVersionsFromResolvedFile
   cp "$resolved" "$source_packages_dir/.telisten-resolved"
@@ -100,6 +100,7 @@ xcodebuild "$@" \
   -sdk macosx \
   -clonedSourcePackagesDirPath "$source_packages_dir" \
   -disableAutomaticPackageResolution \
+  MODULE_CACHE_DIR="$build_root/ModuleCache.noindex" \
   SYMROOT="$build_root/Products" \
   OBJROOT="$build_root/Intermediates" \
   MACOSX_DEPLOYMENT_TARGET="$minimum_os" \

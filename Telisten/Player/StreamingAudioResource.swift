@@ -220,6 +220,29 @@ final class StreamingAudioResource: NSObject, AVAssetResourceLoaderDelegate, @un
     private let videoProvider: AudioByteProvider?
     private let lock = NSLock()
     private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    // AVPlayer rereads the same MP4 header ranges in 64 KiB or 256 KiB chunks
+    // after a seek. Cap the header cache by total bytes (8 MiB) instead of entry
+    // count so 64 KiB reads across 0..8 MiB do not thrash TDLib and the file gate.
+    private var videoHeader: [Int64: Data] = [:]
+    private var videoHeaderBytes = 0
+    private static let videoHeaderByteLimit = 8 * 1_024 * 1_024
+
+    private func headerBytes(at offset: Int64, count: Int) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let bytes = videoHeader[offset], bytes.count == count else { return nil }
+        return bytes
+    }
+
+    private func rememberHeader(_ bytes: Data, at offset: Int64) {
+        lock.lock()
+        defer { lock.unlock() }
+        let previous = videoHeader[offset]?.count ?? 0
+        let nextTotal = videoHeaderBytes - previous + bytes.count
+        guard nextTotal <= Self.videoHeaderByteLimit else { return }
+        videoHeader[offset] = bytes
+        videoHeaderBytes = nextTotal
+    }
 
     init(fileSize: Int64, mimeType: String, provider: @escaping AudioByteProvider) {
         self.fileSize = fileSize
@@ -238,8 +261,12 @@ final class StreamingAudioResource: NSObject, AVAssetResourceLoaderDelegate, @un
             // TDLib already preloads a finite video window. Waiting for the
             // audio window's extra block delays ready frames and leaves detached
             // prefetch work alive after AVPlayer cancels or seeks.
+            let header = offset < 8 * 1_024 * 1_024 && count <= Self.responseSize
+            if header, let cached = headerBytes(at: offset, count: count) { return cached }
             data = try await videoProvider(offset, Int32(count))
             guard data.count == count else { throw URLError(.cannotDecodeContentData) }
+            try Task.checkCancellation()
+            if header { rememberHeader(data, at: offset) }
         } else { data = try await window.bytes(at: offset, length: count) }
         try Task.checkCancellation()
         return data

@@ -16,6 +16,13 @@ def cache_root():
     if not CONFIG.exists():
         return None
 
+    try:
+        return _mounted_cache()
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"共享编译缓存不可用，请手动挂载共享盘并检查缓存镜像后再编译。{error}") from error
+
+
+def _mounted_cache():
     # The iOS renewal job and a manual Mac build may start at the same time.
     with CONFIG.open() as config:
         fcntl.flock(config, fcntl.LOCK_EX)
