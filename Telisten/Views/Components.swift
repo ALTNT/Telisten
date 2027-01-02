@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 #elseif os(macOS)
 import AppKit
+import ImageIO
 #endif
 
 extension View {
@@ -42,9 +43,11 @@ extension Color {
 struct ArtworkTile: View {
     let symbol: String
     let size: CGFloat
+    var cornerRadius: CGFloat? = nil
 
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+        let radius = cornerRadius ?? size * 0.22
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
             .fill(
                 LinearGradient(
                     colors: [.telistenAccent, Color(red: 0.54, green: 0.16, blue: 0.55)],
@@ -67,21 +70,23 @@ struct TrackArtwork: View {
     let track: Track
     let size: CGFloat
     var fallbackSymbol = "music.note"
+    var cornerRadius: CGFloat? = nil
 
     var body: some View {
+        let radius = cornerRadius ?? size * 0.22
         Group {
             if let image = platformImage {
                 image
                     .resizable()
                     .scaledToFill()
             } else {
-                ArtworkTile(symbol: fallbackSymbol, size: size)
+                ArtworkTile(symbol: fallbackSymbol, size: size, cornerRadius: radius)
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .stroke(.white.opacity(0.14), lineWidth: 0.5)
         }
         .accessibilityHidden(true)
@@ -144,7 +149,7 @@ struct ChatAvatar: View {
         guard let image = UIImage(data: data) else { return nil }
         return Image(uiImage: image)
         #elseif os(macOS)
-        guard let image = NSImage(data: data) else { return nil }
+        guard let image = circularMacAvatarImage(from: data, size: size) else { return nil }
         return Image(nsImage: image)
         #else
         return nil
@@ -194,13 +199,60 @@ struct AccountAvatar: View {
         guard let image = UIImage(data: data) else { return nil }
         return Image(uiImage: image)
         #elseif os(macOS)
-        guard let image = NSImage(data: data) else { return nil }
+        guard let image = circularMacAvatarImage(from: data, size: size) else { return nil }
         return Image(nsImage: image)
         #else
         return nil
         #endif
     }
 }
+
+#if os(macOS)
+/// Pre-scales and circularly clips avatars to the requested point size so AppKit
+/// `NSToolbar` / `NSMenu` items never render a raw 640×640 `NSImage` at full size.
+private func circularMacAvatarImage(from data: Data, size: CGFloat) -> NSImage? {
+    guard size > 0,
+          let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    let pixelSide = max(1, Int((size * 2).rounded()))
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: max(pixelSide * 2, 64)
+    ]
+    guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+          cgImage.width > 0, cgImage.height > 0 else { return nil }
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard let context = CGContext(
+        data: nil,
+        width: pixelSide,
+        height: pixelSide,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return nil }
+    let canvas = CGRect(x: 0, y: 0, width: pixelSide, height: pixelSide)
+    context.interpolationQuality = .high
+    context.addEllipse(in: canvas)
+    context.clip()
+    let srcW = CGFloat(cgImage.width)
+    let srcH = CGFloat(cgImage.height)
+    let scale = max(canvas.width / srcW, canvas.height / srcH)
+    let drawW = srcW * scale
+    let drawH = srcH * scale
+    let drawRect = CGRect(
+        x: (canvas.width - drawW) * 0.5,
+        y: (canvas.height - drawH) * 0.5,
+        width: drawW,
+        height: drawH
+    )
+    context.draw(cgImage, in: drawRect)
+    guard let clipped = context.makeImage() else { return nil }
+    let image = NSImage(cgImage: clipped, size: NSSize(width: size, height: size))
+    image.isTemplate = false
+    return image
+}
+#endif
 
 private struct CardModifier: ViewModifier {
     func body(content: Content) -> some View {
@@ -245,33 +297,82 @@ struct ArtworkBackdrop: View {
 
     var body: some View {
         ZStack {
-            Color.telistenBackground
+            baseFill
             if let image = platformImage {
                 GeometryReader { geometry in
-                    image
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .blur(radius: 64, opaque: true)
-                        .saturation(1.35)
-                        .scaleEffect(1.18)
-                        .opacity(colorScheme == .dark ? 0.34 : 0.20)
-                        .clipped()
+                    ZStack {
+                        image
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .blur(radius: 56, opaque: true)
+                            .saturation(colorScheme == .dark ? 1.65 : 1.45)
+                            .scaleEffect(1.24)
+                            .opacity(colorScheme == .dark ? 0.58 : 0.34)
+                            .clipped()
+
+                        // Soft radial bloom behind the hero artwork for depth.
+                        RadialGradient(
+                            colors: [
+                                (colorScheme == .dark ? Color.white : Color.white).opacity(colorScheme == .dark ? 0.08 : 0.25),
+                                .clear
+                            ],
+                            center: UnitPoint(x: 0.5, y: 0.32),
+                            startRadius: 20,
+                            endRadius: max(geometry.size.width, geometry.size.height) * 0.65
+                        )
+                    }
                 }
                 .overlay {
-                    let tint = colorScheme == .dark ? Color.black : Color.white
-                    LinearGradient(
-                        colors: [tint.opacity(0.28), tint.opacity(0.78)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+                    if colorScheme == .dark {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black.opacity(0.24), location: 0.0),
+                                .init(color: .black.opacity(0.46), location: 0.48),
+                                .init(color: .black.opacity(0.76), location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    } else {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .white.opacity(0.36), location: 0.0),
+                                .init(color: .white.opacity(0.62), location: 0.52),
+                                .init(color: .white.opacity(0.84), location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
                 }
                 .transition(.opacity)
+            } else {
+                // Subtle warm-tinted ambient gradient even before artwork loads.
+                LinearGradient(
+                    colors: [
+                        Color.telistenAccent.opacity(colorScheme == .dark ? 0.20 : 0.11),
+                        Color(red: 0.46, green: 0.16, blue: 0.56).opacity(colorScheme == .dark ? 0.16 : 0.08),
+                        .clear
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
             }
         }
         .animation(.easeInOut(duration: 0.45), value: track?.id)
         .ignoresSafeArea()
         .allowsHitTesting(false)
+    }
+
+    private var baseFill: Color {
+        #if os(iOS)
+        Color(uiColor: .systemBackground)
+        #elseif os(macOS)
+        Color(nsColor: .windowBackgroundColor)
+        #else
+        Color.telistenBackground
+        #endif
     }
 
     private var platformImage: Image? {

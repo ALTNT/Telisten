@@ -558,12 +558,23 @@ struct LibraryView: View {
             HStack(spacing: 6) {
                 Group {
                     if let account = model.activeAccount {
+                        #if os(macOS)
+                        AccountAvatar(model: model, account: account, size: 20)
+                        #else
                         AccountAvatar(model: model, account: account, size: 28)
+                        #endif
                     } else {
+                        #if os(macOS)
+                        Image(systemName: "person.crop.circle")
+                            .font(.body)
+                            .frame(width: 20, height: 20)
+                            .foregroundStyle(.secondary)
+                        #else
                         Image(systemName: "person.crop.circle")
                             .font(.title3)
                             .frame(width: 28, height: 28)
                             .foregroundStyle(.secondary)
+                        #endif
                     }
                 }
                 #if !os(macOS)
