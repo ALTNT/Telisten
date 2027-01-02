@@ -11,11 +11,7 @@ struct PlayerBar: View {
     var body: some View {
         VStack(spacing: 0) {
             if !usesWideLayout {
-                CompactSeekBar(
-                    currentTime: model.player.currentTime,
-                    duration: model.player.duration,
-                    onSeek: model.player.seek
-                )
+                PlayerBarCompactSeek(player: model.player)
             } else {
                 Divider()
             }
@@ -36,28 +32,8 @@ struct PlayerBar: View {
             .padding(.vertical, usesWideLayout ? 9 : 7)
         }
         .overlay(alignment: .bottom) {
-            if let lyricPreview, bottomSafeArea > 0, !usesWideLayout {
-                Button {
-                    model.showNowPlaying = true
-                } label: {
-                    VStack(alignment: .center, spacing: 0) {
-                        ForEach(Array(lyricPreview.enumerated()), id: \.offset) { index, line in
-                            Text(line)
-                                .font(.system(size: index == 0 ? 13.4 : 11.5, weight: index == 0 ? .semibold : .regular))
-                                .foregroundStyle(index == 0 ? .primary : .secondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: bottomSafeArea, alignment: .center)
-                }
-                .buttonStyle(.plain)
-                .offset(y: bottomSafeArea)
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("Lyrics preview")
+            if bottomSafeArea > 0, !usesWideLayout {
+                PlayerBarSafeAreaLyrics(model: model, player: model.player, bottomSafeArea: bottomSafeArea)
             }
         }
         // A single surface covers both controls and safe-area lyrics. Separate
@@ -129,35 +105,11 @@ struct PlayerBar: View {
                     Button("Next", systemImage: "forward.fill") { model.next() }
                         .labelStyle(.iconOnly)
 
-                    if let lyricPreview {
-                        Button { model.showNowPlaying = true } label: {
-                            Text(lyricPreview[0])
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .frame(maxWidth: 140, alignment: .leading)
-                        }
-                        .accessibilityLabel("Show lyrics")
-                    }
+                    PlayerBarWideLyricSnippet(model: model, player: model.player)
                 }
                 .font(.callout)
 
-                HStack(spacing: 8) {
-                    Text(DisplayFormat.duration(model.player.currentTime))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: 34, alignment: .trailing)
-                    CompactSeekBar(
-                        currentTime: model.player.currentTime,
-                        duration: model.player.duration,
-                        onSeek: model.player.seek,
-                        barHeight: 4
-                    )
-                    Text(DisplayFormat.duration(model.player.duration))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: 34, alignment: .leading)
-                }
+                PlayerBarWideSeekRow(player: model.player)
             }
             .frame(maxWidth: 460)
             .frame(maxWidth: .infinity)
@@ -276,33 +228,119 @@ struct PlayerBar: View {
             .font(.system(size: size))
         }
     }
+}
 
-    private var lyricPreview: [String]? {
-        guard let track = model.player.track,
-              case let .loaded(lyrics) = model.lyricsState,
-              lyrics.trackID == track.id else { return nil }
-        let lines = lyrics.lines.filter {
-            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        guard !lines.isEmpty else { return nil }
+private struct PlayerBarCompactSeek: View {
+    @ObservedObject var player: AudioPlayer
 
-        let index: Int
-        if lyrics.isSynced {
-            index = lines.lastIndex(where: {
-                guard let time = $0.time else { return false }
-                return time <= model.player.currentTime
-            }) ?? 0
-        } else if model.player.duration > 0 {
-            let progress = min(max(model.player.currentTime / model.player.duration, 0), 1)
-            index = min(Int(progress * Double(lines.count)), lines.count - 1)
-        } else {
-            index = 0
-        }
+    var body: some View {
+        CompactSeekBar(
+            currentTime: player.currentTime,
+            duration: player.duration,
+            onSeek: player.seek
+        )
+    }
+}
 
-        return (0..<2).map { offset in
-            let lineIndex = index + offset
-            return lines.indices.contains(lineIndex) ? lines[lineIndex].text : " "
+private struct PlayerBarWideSeekRow: View {
+    @ObservedObject var player: AudioPlayer
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(DisplayFormat.duration(player.currentTime))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 34, alignment: .trailing)
+            CompactSeekBar(
+                currentTime: player.currentTime,
+                duration: player.duration,
+                onSeek: player.seek,
+                barHeight: 4
+            )
+            Text(DisplayFormat.duration(player.duration))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 34, alignment: .leading)
         }
+    }
+}
+
+private struct PlayerBarWideLyricSnippet: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var player: AudioPlayer
+
+    var body: some View {
+        if let lines = playerBarLyricPreview(model: model, player: player) {
+            Button { model.showNowPlaying = true } label: {
+                Text(lines[0])
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 140, alignment: .leading)
+            }
+            .accessibilityLabel("Show lyrics")
+        }
+    }
+}
+
+private struct PlayerBarSafeAreaLyrics: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var player: AudioPlayer
+    let bottomSafeArea: CGFloat
+
+    var body: some View {
+        if let lines = playerBarLyricPreview(model: model, player: player) {
+            Button {
+                model.showNowPlaying = true
+            } label: {
+                VStack(alignment: .center, spacing: 0) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                        Text(line)
+                            .font(.system(size: index == 0 ? 13.4 : 11.5, weight: index == 0 ? .semibold : .regular))
+                            .foregroundStyle(index == 0 ? .primary : .secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: bottomSafeArea, alignment: .center)
+            }
+            .buttonStyle(.plain)
+            .offset(y: bottomSafeArea)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Lyrics preview")
+        }
+    }
+}
+
+@MainActor
+private func playerBarLyricPreview(model: AppModel, player: AudioPlayer) -> [String]? {
+    guard let track = player.track,
+          case let .loaded(lyrics) = model.lyricsState,
+          lyrics.trackID == track.id else { return nil }
+    let lines = lyrics.lines.filter {
+        !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    guard !lines.isEmpty else { return nil }
+
+    let index: Int
+    if lyrics.isSynced {
+        index = lines.lastIndex(where: {
+            guard let time = $0.time else { return false }
+            return time <= player.currentTime
+        }) ?? 0
+    } else if player.duration > 0 {
+        let progress = min(max(player.currentTime / player.duration, 0), 1)
+        index = min(Int(progress * Double(lines.count)), lines.count - 1)
+    } else {
+        index = 0
+    }
+
+    return (0..<2).map { offset in
+        let lineIndex = index + offset
+        return lines.indices.contains(lineIndex) ? lines[lineIndex].text : " "
     }
 }
 

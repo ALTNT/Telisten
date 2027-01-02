@@ -1,9 +1,10 @@
+import CoreImage
+import ImageIO
 import SwiftUI
 #if os(iOS) || os(visionOS)
 import UIKit
 #elseif os(macOS)
 import AppKit
-import ImageIO
 #endif
 
 extension View {
@@ -97,15 +98,17 @@ struct TrackArtwork: View {
 
     private var platformImage: Image? {
         guard let data = model.artworkData[track.id] else { return nil }
-        #if os(iOS) || os(visionOS)
-        guard let image = UIImage(data: data) else { return nil }
-        return Image(uiImage: image)
-        #elseif os(macOS)
-        guard let image = NSImage(data: data) else { return nil }
-        return Image(nsImage: image)
-        #else
-        return nil
-        #endif
+        return DecodedImageCache.shared.artworkImage(
+            id: track.id,
+            data: data,
+            maxPixelSize: Self.pixelBucket(for: size)
+        )
+    }
+
+    private static func pixelBucket(for pointSize: CGFloat) -> Int {
+        if pointSize <= 64 { return 128 }
+        if pointSize <= 128 { return 256 }
+        return 640
     }
 }
 
@@ -145,15 +148,7 @@ struct ChatAvatar: View {
 
     private var platformImage: Image? {
         guard let data = model.chatAvatarData[chat.id] else { return nil }
-        #if os(iOS) || os(visionOS)
-        guard let image = UIImage(data: data) else { return nil }
-        return Image(uiImage: image)
-        #elseif os(macOS)
-        guard let image = circularMacAvatarImage(from: data, size: size) else { return nil }
-        return Image(nsImage: image)
-        #else
-        return nil
-        #endif
+        return DecodedImageCache.shared.avatarImage(id: "chat:\(chat.id)", data: data, pointSize: size)
     }
 }
 
@@ -195,22 +190,165 @@ struct AccountAvatar: View {
 
     private var platformImage: Image? {
         guard let data = model.accountAvatarData[account.id] else { return nil }
-        #if os(iOS) || os(visionOS)
-        guard let image = UIImage(data: data) else { return nil }
-        return Image(uiImage: image)
-        #elseif os(macOS)
-        guard let image = circularMacAvatarImage(from: data, size: size) else { return nil }
-        return Image(nsImage: image)
+        return DecodedImageCache.shared.avatarImage(id: "account:\(account.id)", data: data, pointSize: size)
+    }
+}
+
+@MainActor
+private final class DecodedImageCache {
+    static let shared = DecodedImageCache()
+
+    #if os(iOS) || os(visionOS)
+    private typealias PlatformImage = UIImage
+    #elseif os(macOS)
+    private typealias PlatformImage = NSImage
+    #endif
+
+    #if os(iOS) || os(visionOS) || os(macOS)
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let cache: NSCache<NSString, PlatformImage> = {
+        let cache = NSCache<NSString, PlatformImage>()
+        cache.countLimit = 180
+        #if os(iOS)
+        cache.totalCostLimit = 16 * 1_024 * 1_024
+        #else
+        cache.totalCostLimit = 24 * 1_024 * 1_024
+        #endif
+        return cache
+    }()
+    #endif
+
+    func artworkImage(id: String, data: Data, maxPixelSize: Int) -> Image? {
+        #if os(iOS) || os(visionOS) || os(macOS)
+        let key = cacheKey(prefix: "art", id: id, sizeBucket: maxPixelSize, data: data)
+        if let cached = cache.object(forKey: key) {
+            return swiftUIImage(cached)
+        }
+        guard let (image, cost) = decodeArtwork(from: data, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        cache.setObject(image, forKey: key, cost: cost)
+        return swiftUIImage(image)
         #else
         return nil
         #endif
     }
+
+    /// Pre-blurs a tiny 96px thumbnail once so ArtworkBackdrop draws a static
+    /// texture without running a continuous full-window GPU Gaussian blur pass.
+    func backdropImage(id: String, data: Data) -> Image? {
+        #if os(iOS) || os(visionOS) || os(macOS)
+        let key = cacheKey(prefix: "bg", id: id, sizeBucket: 96, data: data)
+        if let cached = cache.object(forKey: key) {
+            return swiftUIImage(cached)
+        }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 96
+        ]
+        guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              cgThumb.width > 0, cgThumb.height > 0 else { return nil }
+        let input = CIImage(cgImage: cgThumb)
+        let blurred = input
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 12.0])
+            .cropped(to: input.extent)
+        let finalCG = ciContext.createCGImage(blurred, from: input.extent) ?? cgThumb
+        let cost = finalCG.bytesPerRow * finalCG.height
+        #if os(iOS) || os(visionOS)
+        let image = UIImage(cgImage: finalCG)
+        #else
+        let image = NSImage(cgImage: finalCG, size: NSSize(width: finalCG.width, height: finalCG.height))
+        #endif
+        cache.setObject(image, forKey: key, cost: cost)
+        return swiftUIImage(image)
+        #else
+        return nil
+        #endif
+    }
+
+    func avatarImage(id: String, data: Data, pointSize: CGFloat) -> Image? {
+        #if os(iOS) || os(visionOS) || os(macOS)
+        let bucket = max(16, Int(pointSize.rounded()))
+        let key = cacheKey(prefix: "ava", id: id, sizeBucket: bucket, data: data)
+        if let cached = cache.object(forKey: key) {
+            return swiftUIImage(cached)
+        }
+        #if os(macOS)
+        guard let (image, cost) = circularMacAvatarImage(from: data, size: pointSize) else {
+            return nil
+        }
+        #else
+        let maxPixels = max(64, Int((pointSize * 3).rounded()))
+        guard let (image, cost) = decodeArtwork(from: data, maxPixelSize: maxPixels) else {
+            return nil
+        }
+        #endif
+        cache.setObject(image, forKey: key, cost: cost)
+        return swiftUIImage(image)
+        #else
+        return nil
+        #endif
+    }
+
+    private func cacheKey(prefix: String, id: String, sizeBucket: Int, data: Data) -> NSString {
+        var fingerprint: UInt64 = 1_469_598_103_934_665_603
+        let head = data.prefix(16)
+        let tail = data.suffix(16)
+        for byte in head {
+            fingerprint = (fingerprint ^ UInt64(byte)) &* 1_099_511_628_211
+        }
+        for byte in tail {
+            fingerprint = (fingerprint ^ UInt64(byte)) &* 1_099_511_628_211
+        }
+        return "\(prefix)|\(id)|\(sizeBucket)|\(data.count)|\(fingerprint)" as NSString
+    }
+
+    #if os(iOS) || os(visionOS) || os(macOS)
+    private func swiftUIImage(_ image: PlatformImage) -> Image {
+        #if os(iOS) || os(visionOS)
+        Image(uiImage: image)
+        #else
+        Image(nsImage: image)
+        #endif
+    }
+
+    private func decodeArtwork(from data: Data, maxPixelSize: Int) -> (PlatformImage, Int)? {
+        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+               cgImage.width > 0, cgImage.height > 0 {
+                let cost = cgImage.bytesPerRow * cgImage.height
+                #if os(iOS) || os(visionOS)
+                return (UIImage(cgImage: cgImage), cost)
+                #else
+                let size = NSSize(width: cgImage.width, height: cgImage.height)
+                return (NSImage(cgImage: cgImage, size: size), cost)
+                #endif
+            }
+        }
+        #if os(iOS) || os(visionOS)
+        guard let image = UIImage(data: data) else { return nil }
+        return (image, max(data.count, 1))
+        #else
+        guard let image = NSImage(data: data) else { return nil }
+        return (image, max(data.count, 1))
+        #endif
+    }
+    #endif
 }
 
 #if os(macOS)
 /// Pre-scales and circularly clips avatars to the requested point size so AppKit
 /// `NSToolbar` / `NSMenu` items never render a raw 640×640 `NSImage` at full size.
-private func circularMacAvatarImage(from data: Data, size: CGFloat) -> NSImage? {
+private func circularMacAvatarImage(from data: Data, size: CGFloat) -> (NSImage, Int)? {
     guard size > 0,
           let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
     let pixelSide = max(1, Int((size * 2).rounded()))
@@ -250,7 +388,7 @@ private func circularMacAvatarImage(from data: Data, size: CGFloat) -> NSImage? 
     guard let clipped = context.makeImage() else { return nil }
     let image = NSImage(cgImage: clipped, size: NSSize(width: size, height: size))
     image.isTemplate = false
-    return image
+    return (image, clipped.bytesPerRow * clipped.height)
 }
 #endif
 
@@ -305,9 +443,8 @@ struct ArtworkBackdrop: View {
                             .resizable()
                             .scaledToFill()
                             .frame(width: geometry.size.width, height: geometry.size.height)
-                            .blur(radius: 56, opaque: true)
                             .saturation(colorScheme == .dark ? 1.65 : 1.45)
-                            .scaleEffect(1.24)
+                            .scaleEffect(1.08)
                             .opacity(colorScheme == .dark ? 0.58 : 0.34)
                             .clipped()
 
@@ -377,14 +514,6 @@ struct ArtworkBackdrop: View {
 
     private var platformImage: Image? {
         guard let track, let data = model.artworkData[track.id] else { return nil }
-        #if os(iOS) || os(visionOS)
-        guard let image = UIImage(data: data) else { return nil }
-        return Image(uiImage: image)
-        #elseif os(macOS)
-        guard let image = NSImage(data: data) else { return nil }
-        return Image(nsImage: image)
-        #else
-        return nil
-        #endif
+        return DecodedImageCache.shared.backdropImage(id: track.id, data: data)
     }
 }

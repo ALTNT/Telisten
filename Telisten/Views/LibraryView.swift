@@ -473,7 +473,7 @@ struct LibraryView: View {
                         Image(systemName: connectionStatus == .ready ? "checkmark.shield" : "shield")
                             .overlay {
                                 if connectionStatus != .ready {
-                                    TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                                    TimelineView(.animation(minimumInterval: 1.0 / 12)) { context in
                                         let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
                                         Circle()
                                             .trim(from: 0, to: 0.72)
@@ -508,7 +508,7 @@ struct LibraryView: View {
                             .overlay {
                                 if connectionStatus != .ready {
                                     // Animate only the inner ring, keeping the shield fixed.
-                                    TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                                    TimelineView(.animation(minimumInterval: 1.0 / 12)) { context in
                                         let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
                                         Circle()
                                             .trim(from: 0, to: 0.72)

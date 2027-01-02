@@ -312,7 +312,7 @@ struct NowPlayingView: View {
                         compactTrackHeader(tappableToReturn: false)
                         timeline
                         controls
-                        mediumLyricRegion
+                        MediumLyricRegion(model: model, player: model.player)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                     }
                     .frame(maxWidth: 560)
@@ -522,29 +522,10 @@ struct NowPlayingView: View {
                         favoriteButton(for: track, size: 38)
                     }
 
-                    if let lyricLine = activeSyncedLyricLine {
-                        Button {
-                            withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                                displayMode = .lyrics
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "quote.bubble.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Text(lyricLine)
-                                    .font(.footnote.weight(.medium))
-                                    .foregroundStyle(.primary.opacity(0.84))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    NowPlayingLyricPeek(model: model, player: model.player) {
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                            displayMode = .lyrics
                         }
-                        .buttonStyle(.plain)
-                        .transition(.opacity)
-                        .accessibilityLabel("Show lyrics")
                     }
                 }
                 .padding(.horizontal, 26)
@@ -717,95 +698,6 @@ struct NowPlayingView: View {
         #endif
     }
 
-    private var activeSyncedLyricLine: String? {
-        guard let track = model.player.track,
-              case let .loaded(lyrics) = model.lyricsState,
-              lyrics.trackID == track.id,
-              lyrics.isSynced else { return nil }
-        let timedLines = lyrics.lines.filter {
-            $0.time != nil && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        guard let first = timedLines.first else { return nil }
-        let current = timedLines.last(where: { ($0.time ?? .infinity) <= model.player.currentTime }) ?? first
-        return current.text
-    }
-
-    @ViewBuilder
-    private var mediumLyricRegion: some View {
-        if let lyricWindow {
-            VStack(spacing: 2) {
-                ForEach(Array(lyricWindow.enumerated()), id: \.offset) { index, line in
-                    Text(line)
-                        .font(.system(
-                            size: index == 1 ? 23 : 20,
-                            weight: index == 1 ? .semibold : .regular
-                        ))
-                        .foregroundStyle(index == 1 ? .primary : .secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.68)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity)
-                }
-            }
-            .padding(.horizontal, 24)
-            .animation(.easeInOut(duration: 0.2), value: lyricWindow)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Current lyrics")
-        } else {
-            mediumLyricStatus
-        }
-    }
-
-    @ViewBuilder
-    private var mediumLyricStatus: some View {
-        switch model.lyricsState {
-        case .idle, .loading:
-            VStack(spacing: 8) {
-                ProgressView()
-                Text("Finding lyrics…")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityElement(children: .combine)
-        case .unavailable, .loaded:
-            Label("No lyrics found", systemImage: "quote.bubble")
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.secondary)
-        case .failed:
-            Label("Lyrics unavailable", systemImage: "wifi.exclamationmark")
-                .font(.callout.weight(.medium))
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var lyricWindow: [String]? {
-        guard let track = model.player.track,
-              case let .loaded(lyrics) = model.lyricsState,
-              lyrics.trackID == track.id else { return nil }
-        let lines = lyrics.lines.filter {
-            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        guard !lines.isEmpty else { return nil }
-
-        let currentIndex: Int
-        if lyrics.isSynced {
-            currentIndex = lines.lastIndex(where: {
-                guard let time = $0.time else { return false }
-                return time <= model.player.currentTime
-            }) ?? 0
-        } else if model.player.duration > 0 {
-            let progress = min(max(model.player.currentTime / model.player.duration, 0), 1)
-            currentIndex = min(Int(progress * Double(lines.count)), lines.count - 1)
-        } else {
-            currentIndex = 0
-        }
-
-        return (-1...3).map { offset in
-            let index = currentIndex + offset
-            return lines.indices.contains(index) ? lines[index].text : " "
-        }
-    }
-
     private var listenTogetherSubtitle: String? {
         guard case let .live(session) = model.listenTogetherState else { return nil }
         return "Live in \(session.chat.title)"
@@ -917,18 +809,143 @@ private struct PlaybackQueue: View {
     }
 }
 
+private struct NowPlayingLyricPeek: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var player: AudioPlayer
+    let onOpenLyrics: () -> Void
+
+    var body: some View {
+        if let lyricLine = activeSyncedLyricLine {
+            Button(action: onOpenLyrics) {
+                HStack(spacing: 6) {
+                    Image(systemName: "quote.bubble.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(lyricLine)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.primary.opacity(0.84))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .transition(.opacity)
+            .accessibilityLabel("Show lyrics")
+        }
+    }
+
+    private var activeSyncedLyricLine: String? {
+        guard let track = player.track,
+              case let .loaded(lyrics) = model.lyricsState,
+              lyrics.trackID == track.id,
+              lyrics.isSynced else { return nil }
+        let timedLines = lyrics.lines.filter {
+            $0.time != nil && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard let first = timedLines.first else { return nil }
+        let current = timedLines.last(where: { ($0.time ?? .infinity) <= player.currentTime }) ?? first
+        return current.text
+    }
+}
+
+private struct MediumLyricRegion: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var player: AudioPlayer
+
+    var body: some View {
+        if let lyricWindow {
+            VStack(spacing: 2) {
+                ForEach(Array(lyricWindow.enumerated()), id: \.offset) { index, line in
+                    Text(line)
+                        .font(.system(
+                            size: index == 1 ? 23 : 20,
+                            weight: index == 1 ? .semibold : .regular
+                        ))
+                        .foregroundStyle(index == 1 ? .primary : .secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.68)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(.horizontal, 24)
+            .animation(.easeInOut(duration: 0.2), value: lyricWindow)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Current lyrics")
+        } else {
+            switch model.lyricsState {
+            case .idle, .loading:
+                VStack(spacing: 8) {
+                    ProgressView()
+                    Text("Finding lyrics…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+            case .unavailable, .loaded:
+                Label("No lyrics found", systemImage: "quote.bubble")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+            case .failed:
+                Label("Lyrics unavailable", systemImage: "wifi.exclamationmark")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var lyricWindow: [String]? {
+        guard let track = player.track,
+              case let .loaded(lyrics) = model.lyricsState,
+              lyrics.trackID == track.id else { return nil }
+        let lines = lyrics.lines.filter {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !lines.isEmpty else { return nil }
+
+        let currentIndex: Int
+        if lyrics.isSynced {
+            currentIndex = lines.lastIndex(where: {
+                guard let time = $0.time else { return false }
+                return time <= player.currentTime
+            }) ?? 0
+        } else if player.duration > 0 {
+            let progress = min(max(player.currentTime / player.duration, 0), 1)
+            currentIndex = min(Int(progress * Double(lines.count)), lines.count - 1)
+        } else {
+            currentIndex = 0
+        }
+
+        return (-1...3).map { offset in
+            let index = currentIndex + offset
+            return lines.indices.contains(index) ? lines[index].text : " "
+        }
+    }
+}
+
 private struct PlaybackTimeline: View {
     @ObservedObject var model: AppModel
-    var showsFormatBadge = false
-    var horizontalPadding: CGFloat = 26
+    @ObservedObject private var player: AudioPlayer
+    var showsFormatBadge: Bool
+    var horizontalPadding: CGFloat
     @State private var scrubFraction: CGFloat?
     @State private var isHovered = false
 
+    init(model: AppModel, showsFormatBadge: Bool = false, horizontalPadding: CGFloat = 26) {
+        self.model = model
+        self._player = ObservedObject(wrappedValue: model.player)
+        self.showsFormatBadge = showsFormatBadge
+        self.horizontalPadding = horizontalPadding
+    }
+
     var body: some View {
-        let duration = model.player.duration
+        let duration = player.duration
         let canSeek = duration.isFinite && duration > 0
-        let fraction = scrubFraction ?? (canSeek ? CGFloat(min(max(model.player.currentTime / duration, 0), 1)) : 0)
-        let displayedTime = scrubFraction.map { TimeInterval($0) * duration } ?? model.player.currentTime
+        let fraction = scrubFraction ?? (canSeek ? CGFloat(min(max(player.currentTime / duration, 0), 1)) : 0)
+        let displayedTime = scrubFraction.map { TimeInterval($0) * duration } ?? player.currentTime
         let remaining = max(0, duration - displayedTime)
         let isDragging = scrubFraction != nil
         let isExpanded = isDragging || isHovered
@@ -966,7 +983,7 @@ private struct PlaybackTimeline: View {
                             }
                             let finalFraction = min(max(value.location.x / width, 0), 1)
                             scrubFraction = nil
-                            model.player.seek(to: TimeInterval(finalFraction) * duration)
+                            player.seek(to: TimeInterval(finalFraction) * duration)
                         }
                 )
             }
@@ -984,7 +1001,7 @@ private struct PlaybackTimeline: View {
                 .font(.caption2.monospacedDigit().weight(.medium))
                 .foregroundStyle(.secondary)
 
-                if showsFormatBadge, let track = model.player.track {
+                if showsFormatBadge, let track = player.track {
                     AudioFormatPill(track: track)
                 }
             }
@@ -1238,8 +1255,15 @@ struct LyricsPanel: View {
     }
 
     @ObservedObject var model: AppModel
-    var style: Style = .player
+    @ObservedObject private var player: AudioPlayer
+    var style: Style
     @State private var isShowingMatchChooser = false
+
+    init(model: AppModel, style: Style = .player) {
+        self.model = model
+        self._player = ObservedObject(wrappedValue: model.player)
+        self.style = style
+    }
 
     var body: some View {
         Group {
@@ -1512,6 +1536,6 @@ struct LyricsPanel: View {
         guard lyrics.isSynced else { return nil }
         let timedLines = lyrics.lines.filter { $0.time != nil }
         guard let first = timedLines.first else { return nil }
-        return timedLines.last(where: { ($0.time ?? .infinity) <= model.player.currentTime })?.id ?? first.id
+        return timedLines.last(where: { ($0.time ?? .infinity) <= player.currentTime })?.id ?? first.id
     }
 }

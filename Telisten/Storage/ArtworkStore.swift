@@ -1,5 +1,63 @@
 @preconcurrency import AVFoundation
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+enum ArtworkImageNormalizer {
+    static let defaultMaxPixelSize = 600
+    private static let passthroughByteLimit = 140 * 1_024
+
+    /// Downscales oversized album art and re-encodes as JPEG so disk and RAM caches
+    /// never hold multi-megabyte 3000×3000 FLAC/MP3 embedded covers.
+    static func normalize(
+        _ data: Data,
+        maxPixelSize: Int = defaultMaxPixelSize,
+        compressionQuality: CGFloat = 0.84
+    ) -> Data {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return data
+        }
+        if data.count <= passthroughByteLimit,
+           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = properties[kCGImagePropertyPixelWidth] as? Int,
+           let height = properties[kCGImagePropertyPixelHeight] as? Int,
+           max(width, height) <= maxPixelSize {
+            return data
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),
+              cgImage.width > 0, cgImage.height > 0 else {
+            return data
+        }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output as CFMutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return data
+        }
+        let encodeOptions: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: compressionQuality
+        ]
+        CGImageDestinationAddImage(destination, cgImage, encodeOptions as CFDictionary)
+        guard CGImageDestinationFinalize(destination), output.length > 0 else {
+            return data
+        }
+        let encoded = output as Data
+        // Keep the smaller representation when the source is already compact.
+        if data.count <= passthroughByteLimit, encoded.count >= data.count {
+            return data
+        }
+        return encoded
+    }
+}
 
 enum EmbeddedArtworkReader {
     private static let maxArtworkBytes = 16 * 1_024 * 1_024
@@ -68,6 +126,7 @@ enum EmbeddedArtworkReader {
 
 actor ArtworkStore {
     private let root: URL
+    private let oversizedMigrationBytes = 180 * 1_024
 
     init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -76,11 +135,21 @@ actor ArtworkStore {
     }
 
     func data(for track: Track) -> Data? {
-        try? Data(contentsOf: url(for: track))
+        let fileURL = url(for: track)
+        guard let raw = try? Data(contentsOf: fileURL), !raw.isEmpty else { return nil }
+        guard raw.count > oversizedMigrationBytes else { return raw }
+        let normalized = ArtworkImageNormalizer.normalize(raw)
+        if normalized.count < raw.count {
+            try? normalized.write(to: fileURL, options: .atomic)
+        }
+        return normalized
     }
 
-    func save(_ data: Data, for track: Track) {
-        try? data.write(to: url(for: track), options: .atomic)
+    @discardableResult
+    func save(_ data: Data, for track: Track) -> Data {
+        let normalized = ArtworkImageNormalizer.normalize(data)
+        try? normalized.write(to: url(for: track), options: .atomic)
+        return normalized
     }
 
     private func url(for track: Track) -> URL {

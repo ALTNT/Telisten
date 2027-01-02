@@ -179,6 +179,12 @@ final class AppModel: ObservableObject {
     private var resumingDownloadIDs: Set<String> = []
     private var artworkLoading: Set<String> = []
     private var artworkResolved: Set<String> = []
+    private var artworkLRU: [String] = []
+    #if os(iOS)
+    private static let maxInMemoryArtworkEntries = 80
+    #else
+    private static let maxInMemoryArtworkEntries = 120
+    #endif
     private var avatarLoading: Set<String> = []
     private var avatarResolved: Set<String> = []
     private var accountAvatarLoading: Set<String> = []
@@ -250,13 +256,20 @@ final class AppModel: ObservableObject {
         restoreAccounts()
         restoreLibrary()
         if !accounts.isEmpty { phase = .connecting }
-        player.objectWillChange
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.objectWillChange.send()
-                }
+        // Forward only discrete player state changes to AppModel so 0.5s playback
+        // time ticks never rebuild the entire library, sidebar, or blurred backdrops.
+        Publishers.Merge4(
+            player.$track.map(\.?.id).removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            player.$isPlaying.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            player.$isLoading.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            player.$volume.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher()
+        )
+        .sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.objectWillChange.send()
             }
-            .store(in: &cancellables)
+        }
+        .store(in: &cancellables)
         player.$isPlaying.removeDuplicates()
             .sink { [weak self] isPlaying in
                 guard isPlaying else { return }
@@ -2009,8 +2022,8 @@ final class AppModel: ObservableObject {
         if let localURL = await cache.localURL(for: track),
            let embedded = await EmbeddedArtworkReader.artwork(from: localURL),
            !embedded.isEmpty {
-            applyArtwork(embedded, for: track)
-            await artworkStore.save(embedded, for: track)
+            let normalized = await artworkStore.save(embedded, for: track)
+            applyArtwork(normalized, for: track)
             resolved = true
             return
         }
@@ -2030,8 +2043,8 @@ final class AppModel: ObservableObject {
         guard phase == .ready else { return }
         do {
             if let data = try await telegram.artwork(for: track), !data.isEmpty {
-                applyArtwork(data, for: track)
-                await artworkStore.save(data, for: track)
+                let normalized = await artworkStore.save(data, for: track)
+                applyArtwork(normalized, for: track)
             }
             resolved = true
         } catch {
@@ -2052,15 +2065,33 @@ final class AppModel: ObservableObject {
 
     private func useEmbeddedArtwork(for track: Track, at url: URL) async {
         guard let embedded = await EmbeddedArtworkReader.artwork(from: url), !embedded.isEmpty else { return }
-        // Prefer full-resolution embedded art over missing or smaller Telegram thumbnails.
-        if let existing = artworkData[track.id], existing.count >= embedded.count { return }
-        applyArtwork(embedded, for: track)
+        // Normalize off the main actor before comparing so 3000×3000 FLAC covers never enter RAM raw.
+        let normalized = await artworkStore.save(embedded, for: track)
+        if let existing = artworkData[track.id], existing.count >= normalized.count { return }
+        applyArtwork(normalized, for: track)
         artworkResolved.insert(track.id)
-        await artworkStore.save(embedded, for: track)
     }
 
     private func applyArtwork(_ data: Data, for track: Track) {
         artworkData[track.id] = data
+        if let existingIndex = artworkLRU.firstIndex(of: track.id) {
+            artworkLRU.remove(at: existingIndex)
+        }
+        artworkLRU.append(track.id)
+        if artworkData.count > Self.maxInMemoryArtworkEntries {
+            let protectedID = player.track?.id
+            var index = 0
+            while artworkData.count > Self.maxInMemoryArtworkEntries, index < artworkLRU.count {
+                let candidate = artworkLRU[index]
+                if candidate == protectedID || candidate == track.id {
+                    index += 1
+                    continue
+                }
+                artworkLRU.remove(at: index)
+                artworkData.removeValue(forKey: candidate)
+                artworkResolved.remove(candidate)
+            }
+        }
         if player.track?.id == track.id {
             player.setArtwork(data, for: track.id)
         }
@@ -3302,6 +3333,7 @@ final class AppModel: ObservableObject {
         artworkData = [:]
         artworkLoading = []
         artworkResolved = []
+        artworkLRU = []
         chatAvatarData = [:]
         avatarLoading = []
         avatarResolved = []

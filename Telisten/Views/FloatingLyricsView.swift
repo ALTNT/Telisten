@@ -76,6 +76,7 @@ struct OpenLyricsWindowButton: View {
 
 struct FloatingLyricsView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var player: AudioPlayer
     @AppStorage(AppLanguage.storageKey) private var language = AppLanguage.system
     @Environment(\.locale) private var locale
     private var preferences = FloatingLyricsPreferences()
@@ -92,16 +93,17 @@ struct FloatingLyricsView: View {
 
     init(model: AppModel) {
         self.model = model
+        self._player = ObservedObject(wrappedValue: model.player)
     }
 
     private var lyrics: TrackLyrics? {
-        guard let track = model.player.track, case let .loaded(value) = model.lyricsState,
+        guard let track = player.track, case let .loaded(value) = model.lyricsState,
               value.trackID == track.id else { return nil }
         return value
     }
 
     private var excerpt: FloatingLyricExcerpt? {
-        lyrics.map { FloatingLyricExcerpt(lyrics: $0, time: model.player.currentTime, plainLineIndex: plainLineIndex) }
+        lyrics.map { FloatingLyricExcerpt(lyrics: $0, time: player.currentTime, plainLineIndex: plainLineIndex) }
     }
 
     private var showsControls: Bool {

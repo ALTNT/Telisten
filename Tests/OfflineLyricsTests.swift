@@ -1,4 +1,7 @@
+import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 // Run with Scripts/test-offline-lyrics.sh. Uses production models and service,
 // an isolated on-disk library and a provider that fails every offline request.
@@ -226,7 +229,29 @@ enum OfflineLyricsTests {
         try flacFile.write(to: flacCoverURL)
         let extractedCover = await EmbeddedArtworkReader.artwork(from: flacCoverURL)
         precondition(extractedCover == frontCoverPayload, "FLAC embedded artwork must prefer Front Cover and skip URI references")
-        print("PASS: audio format badges and FLAC embedded artwork extraction")
+
+        // ArtworkImageNormalizer downscales oversized images to <=600px JPEG while passing through non-images.
+        precondition(ArtworkImageNormalizer.normalize(frontCoverPayload) == frontCoverPayload)
+        let bigSide = 1_200
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let cgContext = CGContext(
+            data: nil, width: bigSide, height: bigSide, bitsPerComponent: 8, bytesPerRow: 0,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        cgContext.setFillColor(red: 0.9, green: 0.3, blue: 0.2, alpha: 1)
+        cgContext.fill(CGRect(x: 0, y: 0, width: bigSide, height: bigSide))
+        let bigImage = cgContext.makeImage()!
+        let bigPNG = NSMutableData()
+        let destination = CGImageDestinationCreateWithData(bigPNG as CFMutableData, UTType.png.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(destination, bigImage, nil)
+        precondition(CGImageDestinationFinalize(destination))
+        let normalized = ArtworkImageNormalizer.normalize(bigPNG as Data, maxPixelSize: 600)
+        let normalizedSource = CGImageSourceCreateWithData(normalized as CFData, nil)!
+        let normalizedProps = CGImageSourceCopyPropertiesAtIndex(normalizedSource, 0, nil) as! [CFString: Any]
+        let normalizedWidth = normalizedProps[kCGImagePropertyPixelWidth] as! Int
+        let normalizedHeight = normalizedProps[kCGImagePropertyPixelHeight] as! Int
+        precondition(normalizedWidth == 600 && normalizedHeight == 600, "Oversized artwork must normalize to 600x600")
+        print("PASS: audio format badges, FLAC embedded artwork extraction, and artwork normalization")
         print("PASS: cached replay, persisted selection/candidates, shared document, server change, existing cache, attached LRC")
         print("PASS: MP3/M4A/FLAC embedded tags, timestamps, priority, persisted embedded lyrics, plain text, explicit selection, unreadable files")
     }

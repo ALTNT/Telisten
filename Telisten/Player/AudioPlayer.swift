@@ -70,7 +70,6 @@ final class AudioPlayer: ObservableObject {
         if volume > 0.001 { volumeBeforeMute = volume }
         player.automaticallyWaitsToMinimizeStalling = false
         if configureSystemPlayback { configureAudioSession() }
-        installTimeObserver()
         installTimeControlObserver()
         if configureSystemPlayback { installRemoteCommands() }
     }
@@ -170,6 +169,7 @@ final class AudioPlayer: ObservableObject {
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         statusObservation = nil
         self.track = track
+        installTimeObserver()
         duration = track.duration.isFinite ? max(0, track.duration) : 0
         currentTime = max(0, startAt)
         pendingStartTime = startAt > 0 ? startAt : nil
@@ -328,27 +328,33 @@ final class AudioPlayer: ObservableObject {
     #endif
 
     private func installTimeObserver() {
+        guard timeObserver == nil else { return }
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
             queue: .main
-        ) { [weak self] time in
+        ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 // Read the current item when the actor task runs; the callback
                 // may have been queued immediately before a track switch.
-                let previousDuration = self.duration
-                let seconds = self.player.currentTime().seconds
-                self.currentTime = max(0, seconds.isFinite ? seconds : 0)
+                let rawSeconds = self.player.currentTime().seconds
+                let newTime = max(0, rawSeconds.isFinite ? rawSeconds : 0)
+                if abs(newTime - self.currentTime) >= 0.05 {
+                    self.currentTime = newTime
+                }
                 if let item = self.player.currentItem, item.status == .readyToPlay,
                    item.duration.seconds.isFinite {
-                    let itemDuration = item.duration.seconds
-                    self.duration = max(0, itemDuration)
-                }
-                // MPNowPlayingInfoCenter extrapolates elapsed time from rate; only push
-                // on periodic ticks when duration resolves or changes significantly so
-                // iOS does not repeatedly re-encode Now Playing artwork every 0.5s.
-                if abs(self.duration - previousDuration) >= 0.5 {
-                    self.updateNowPlaying()
+                    let itemDuration = max(0, item.duration.seconds)
+                    if abs(itemDuration - self.duration) >= 0.05 {
+                        let previousDuration = self.duration
+                        self.duration = itemDuration
+                        // MPNowPlayingInfoCenter extrapolates elapsed time from rate; only push
+                        // on periodic ticks when duration resolves or changes significantly so
+                        // iOS does not repeatedly re-encode Now Playing artwork every 0.5s.
+                        if abs(self.duration - previousDuration) >= 0.5 {
+                            self.updateNowPlaying()
+                        }
+                    }
                 }
             }
         }
@@ -374,6 +380,10 @@ final class AudioPlayer: ObservableObject {
     }
 
     private func clearCurrentItem() {
+        if let timeObserver {
+            player.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
         statusObservation = nil
