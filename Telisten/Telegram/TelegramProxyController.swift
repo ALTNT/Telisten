@@ -61,16 +61,21 @@ final class TelegramProxyController: NSObject, ObservableObject {
         started = true
         monitor.pathUpdateHandler = { [weak self] path in
             let wifi = path.usesInterfaceType(.wifi)
+            let networkType = Self.tdlibNetworkType(for: path)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isWiFi = wifi
                 if !wifi {
                     _ = self.wifiNetworkState.update(isWiFi: false, ssid: nil, canReadSSID: true)
                 }
+                await self.telegram.updateSystemNetworkType(networkType)
                 await self.refresh()
             }
         }
         monitor.start(queue: DispatchQueue(label: "Telisten.proxy-network"))
+        if monitor.currentPath.status == .satisfied {
+            await telegram.updateSystemNetworkType(Self.tdlibNetworkType(for: monitor.currentPath))
+        }
         // Path updates can omit a change between two Wi-Fi access points.
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -84,6 +89,13 @@ final class TelegramProxyController: NSObject, ObservableObject {
             }
         }
         await refresh()
+    }
+
+    nonisolated private static func tdlibNetworkType(for path: NWPath) -> TelegramService.SystemNetworkType {
+        guard path.status == .satisfied else { return .none }
+        if path.usesInterfaceType(.wifi) { return .wifi }
+        if path.usesInterfaceType(.cellular) { return .cellular }
+        return .other
     }
 
     func save(_ value: TelegramProxyConfiguration) async -> Bool {

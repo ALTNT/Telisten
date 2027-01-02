@@ -77,7 +77,9 @@ private actor ForegroundConnectionHarness {
     var proxyClientReady = true
     var importedMusicIsForeground = true
     var isShuttingDown = false
+    struct SystemNetworkType: Sendable { var tdlibType: String { "wifi" } }
     var proxyHealth = SOCKS5ConnectionHealth()
+    var currentSystemNetworkType: SystemNetworkType?
     var transportHealth = TelegramTransportHealth()
     var connectionStateObservers: [UUID: AsyncStream<String>.Continuation] = [:]
     let videoSearches = VideoSharedRequests<VideoPage>()
@@ -192,19 +194,22 @@ private enum ForegroundConnectionTests {
     @MainActor
     static func main() async throws {
         var health = SOCKS5ConnectionHealth()
-        precondition(health.poll(state: "connectionStateReady", now: 0) == .probe)
-        precondition(health.poll(state: "connectionStateReady", now: 15) == .skip)
-        precondition(health.poll(state: "connectionStateConnectingToProxy", now: 30) == .probe)
-        precondition(health.poll(state: "connectionStateConnecting", now: 45) == .probe)
-        precondition(health.poll(state: "connectionStateConnecting", now: 60) == .recover)
-        health.recordRecovery(now: 60)
-        precondition(health.poll(state: "connectionStateConnecting", now: 75) == .probe)
-        precondition(health.poll(state: "connectionStateConnecting", now: 105) == .probe)
-        precondition(health.poll(state: "connectionStateConnecting", now: 180) == .recover)
+        precondition(health.poll(state: "connectionStateReady", now: 0) == .skip)
+        precondition(health.poll(state: "connectionStateReady", now: 120) == .skip)
+        precondition(health.poll(state: "connectionStateConnectingToProxy", now: 30) == .skip)
+        precondition(health.poll(state: "connectionStateConnecting", now: 45) == .skip)
+        precondition(health.poll(state: "connectionStateConnecting", now: 55) == .probe)
+        precondition(health.poll(state: "connectionStateConnecting", now: 70) == .skip)
+        precondition(health.poll(state: "connectionStateConnecting", now: 90) == .recover)
+        health.recordRecovery(now: 90)
+        precondition(health.poll(state: "connectionStateConnecting", now: 105) == .skip)
+        precondition(health.poll(state: "connectionStateConnecting", now: 130) == .probe)
+        precondition(health.poll(state: "connectionStateConnecting", now: 165) == .probe)
+        precondition(health.poll(state: "connectionStateConnecting", now: 210) == .recover)
         health.resetConnection()
-        precondition(health.poll(state: "connectionStateConnecting", now: 195) == .probe)
+        precondition(health.poll(state: "connectionStateConnecting", now: 225) == .skip)
         precondition(health.poll(state: "connectionStateWaitingForNetwork", now: 240) == .skip)
-        print("PASS: SOCKS5 probe interval, sustained stalls and restart cooldown")
+        print("PASS: SOCKS5 quiet ready state, delayed connecting probes, sustained stalls and restart cooldown")
 
         let connectingApp = ForegroundAppHarness(phase: .connecting, secondsInBackground: 60)
         await connectingApp.applicationDidBecomeActive()

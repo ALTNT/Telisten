@@ -185,17 +185,24 @@ struct SOCKS5ConnectionHealth {
     mutating func poll(state: String, now: TimeInterval) -> Action {
         switch state {
         case "connectionStateReady":
-            // A failed independent ping must never tear down a ready client.
-            guard now - (lastProbe ?? -.infinity) >= 60 else { return .skip }
-            lastProbe = now
-            return .probe
+            // Leave a ready SOCKS5 client undisturbed in the background; active
+            // transfers and requests trigger on-demand recovery when they stall.
+            connectingSince = nil
+            return .skip
         case "connectionStateConnecting", "connectionStateConnectingToProxy":
             if connectingSince == nil { connectingSince = now }
+            let elapsed = now - (connectingSince ?? now)
+            // Let TDLib finish normal handshakes before probing, and avoid
+            // opening frequent parallel pingProxy tunnels through SOCKS5.
+            if elapsed >= 60, canRestart(now: now) {
+                lastProbe = now
+                return .recover
+            }
+            guard elapsed >= 25, now - (lastProbe ?? -.infinity) >= 30 else { return .skip }
             lastProbe = now
-            guard now - (connectingSince ?? now) >= 30,
-                  canRestart(now: now) else { return .probe }
-            return .recover
+            return .probe
         default:
+            connectingSince = nil
             return .skip
         }
     }

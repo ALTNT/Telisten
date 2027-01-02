@@ -173,6 +173,7 @@ actor TelegramService {
     private var authorizationState: AuthorizationState?
     private var proxyHealth = SOCKS5ConnectionHealth()
     private var proxyHealthTask: Task<Void, Never>?
+    private var currentSystemNetworkType: SystemNetworkType?
     private let videoSearches = VideoSharedRequests<VideoPage>()
     private let networkProbes = VideoSharedRequests<Void>()
     private let choiceRequests = VideoSharedRequests<VideoPlaybackChoice>()
@@ -239,6 +240,46 @@ actor TelegramService {
     private var clientUpdateTask: Task<Void, Never>?
     private let webProxyCarriers = TelegramWebProxyCarriers()
     private var pendingWebProbes: [UUID: WebProxyConfiguration] = [:]
+
+    enum SystemNetworkType: String, Equatable, Sendable {
+        case none, wifi, cellular, other
+
+        var tdlibType: NetworkType {
+            switch self {
+            case .none: .networkTypeNone
+            case .wifi: .networkTypeWiFi
+            case .cellular: .networkTypeMobile
+            case .other: .networkTypeOther
+            }
+        }
+    }
+
+    func updateSystemNetworkType(_ type: SystemNetworkType) async {
+        guard currentSystemNetworkType != type else { return }
+        currentSystemNetworkType = type
+        PlaybackDiagnostics.log("telegram_network_type type=\(type.rawValue)")
+        guard let client, proxyClientReady, !replacingSession, !reconnectingClient,
+              closingClientID == nil, !isShuttingDown else { return }
+        do {
+            try await VideoListRequest<Void>.run(timeout: .seconds(3)) { completion in
+                try client.setNetworkType(type: type.tdlibType) { result in completion(result.map { _ in () }) }
+            }
+        } catch {
+            PlaybackDiagnostics.log("telegram_network_type_failed \(Self.diagnosticErrorDetail(error))")
+        }
+    }
+
+    private static func diagnosticErrorDetail(_ error: Swift.Error) -> String {
+        if let tdError = error as? TDLibKit.Error {
+            let message = tdError.code == 406 ? "suppressed" : String(tdError.message.prefix(200))
+            return "tdlibCode=\(tdError.code) tdlibMessage=\(message.debugDescription)"
+        }
+        if error is CancellationError {
+            return "cancelled=true"
+        }
+        let nsError = error as NSError
+        return "domain=\(nsError.domain) code=\(nsError.code) description=\(String(nsError.localizedDescription.prefix(200)).debugDescription)"
+    }
 
     func setConnectionProxy(_ proxy: SOCKS5ProxyConfiguration?) async throws {
         try await applyConnectionProxy(proxy.map { .socks5($0.normalized) })
@@ -387,7 +428,7 @@ actor TelegramService {
             return seconds
         } catch {
             // Never include proxy credentials or WEB secrets in probe logs.
-            PlaybackDiagnostics.log("telegram_latency_failed mode=\(value.mode) code=\((error as NSError).code) state=\(connectionState)")
+            PlaybackDiagnostics.log("telegram_latency_failed mode=\(value.mode) \(Self.diagnosticErrorDetail(error)) state=\(connectionState)")
             throw error
         }
     }
@@ -2806,6 +2847,14 @@ actor TelegramService {
             guard client?.id == created.id, accountID == initializationAccountID else { throw CancellationError() }
             // TDLib needs its database parameters before proxy configuration;
             // apply before issuing any login or media request.
+            // Keep IPv4 preferred so IPv4 SOCKS5 proxies are not asked to route IPv6 DC endpoints.
+            _ = try? await created.setOption(
+                name: "prefer_ipv6",
+                value: .optionValueBoolean(OptionValueBoolean(value: false))
+            )
+            if let networkType = currentSystemNetworkType {
+                _ = try? await created.setNetworkType(type: networkType.tdlibType)
+            }
             proxyClientReady = true
             initializationStage = "applyConnectionProxy"
             try await applyConnectionProxy(desiredProxy)
@@ -2919,23 +2968,14 @@ actor TelegramService {
                 PlaybackDiagnostics.log("telegram_socks_probe client=\(clientID) seconds=\(seconds) state=\(connectionState)")
                 probeSucceeded = true
             } catch {
-                PlaybackDiagnostics.log("telegram_socks_probe_failed client=\(clientID) code=\((error as NSError).code) state=\(connectionState)")
+                PlaybackDiagnostics.log("telegram_socks_probe_failed client=\(clientID) \(Self.diagnosticErrorDetail(error)) state=\(connectionState)")
                 probeSucceeded = false
             }
-            if revision == proxyHealth.revision {
-                if connectionState == "connectionStateReady" {
-                    // Probe the active TDLib client socket too: pingProxy uses a fresh
-                    // connection and can succeed even when existing sockets are half-open.
-                    if await networkProbeTimedOut(clientID: clientID, revision: revision),
-                       await networkProbeTimedOut(clientID: clientID, revision: revision) {
-                        await refreshStalledTransport(clientID: clientID, revision: revision, reason: "socks_probe")
-                    }
-                } else if probeSucceeded,
-                          ["connectionStateConnecting", "connectionStateConnectingToProxy"].contains(connectionState) {
-                    // A fresh probe reached Telegram through this SOCKS5 proxy while
-                    // TDLib's main connection is stuck connecting/backing off.
-                    await refreshStalledTransport(clientID: clientID, revision: revision, reason: "socks_probe_connecting")
-                }
+            if revision == proxyHealth.revision, probeSucceeded,
+               ["connectionStateConnecting", "connectionStateConnectingToProxy"].contains(connectionState) {
+                // A fresh probe reached Telegram through this SOCKS5 proxy while
+                // TDLib's main connection is stuck connecting/backing off.
+                await refreshStalledTransport(clientID: clientID, revision: revision, reason: "socks_probe_connecting")
             }
             // A fresh ping and the existing connection can disagree. Only a
             // continuously stuck client warrants reopening the database.
@@ -3026,7 +3066,7 @@ actor TelegramService {
               desiredProxy == appliedProxy, !replacingSession, !isShuttingDown else { return false }
         do {
             try await networkProbes.run("\(clientID):\(revision)") {
-                try await VideoListRequest<Void>.run(timeout: .seconds(3)) { completion in
+                try await VideoListRequest<Void>.run(timeout: .seconds(5)) { completion in
                     try client.testNetwork { result in completion(result.map { _ in () }) }
                 }
             }
@@ -3037,7 +3077,8 @@ actor TelegramService {
         } catch {
             guard !Task.isCancelled, self.client?.id == clientID, proxyHealth.revision == revision else { return false }
             setNetworkProbeFailed(true)
-            PlaybackDiagnostics.log("telegram_network_probe_failed client=\(clientID) code=\((error as NSError).code)")
+            let detail = String(describing: error).prefix(200)
+            PlaybackDiagnostics.log("telegram_network_probe_failed client=\(clientID) code=\((error as NSError).code) detail=\(String(detail).debugDescription)")
             return (error as? URLError)?.code == .timedOut
         }
     }
@@ -3067,10 +3108,11 @@ actor TelegramService {
         }
         PlaybackDiagnostics.log("telegram_transport_refresh client=\(clientID) reason=\(reason)")
         do {
-            // Reassert TDLib's default network type to reopen sockets in place.
+            // Reassert TDLib's network type to reopen sockets in place.
             // This preserves the enabled proxy, database, file IDs and playback sessions.
+            let networkType = currentSystemNetworkType
             try await VideoListRequest<Void>.run(timeout: .seconds(3)) { completion in
-                try client.setNetworkType(type: nil) { result in completion(result.map { _ in () }) }
+                try client.setNetworkType(type: networkType?.tdlibType) { result in completion(result.map { _ in () }) }
             }
             return true
         } catch {
