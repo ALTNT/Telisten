@@ -2,6 +2,11 @@
 import Combine
 import Foundation
 @preconcurrency import MediaPlayer
+#if os(iOS) || os(visionOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 @MainActor
 final class AudioPlayer: ObservableObject {
@@ -50,6 +55,8 @@ final class AudioPlayer: ObservableObject {
     private var wantsPlayback = false
     private var volumeBeforeMute: Float = 1
     private var pendingStartTime: TimeInterval?
+    private var nowPlayingArtwork: MPMediaItemArtwork?
+    private var nowPlayingArtworkTrackID: String?
 
     init(player: AVPlayer = AVPlayer(), configureSystemPlayback: Bool = true) {
         self.player = player
@@ -417,17 +424,58 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
+    func setArtwork(_ data: Data?, for trackID: String) {
+        guard track?.id == trackID else { return }
+        guard let data, !data.isEmpty else {
+            nowPlayingArtwork = nil
+            nowPlayingArtworkTrackID = nil
+            updateNowPlaying()
+            return
+        }
+        guard let artwork = NowPlayingArtworkFactory.makeArtwork(from: data) else { return }
+        nowPlayingArtwork = artwork
+        nowPlayingArtworkTrackID = trackID
+        updateNowPlaying()
+    }
+
     private func updateNowPlaying() {
         guard let track else {
+            nowPlayingArtwork = nil
+            nowPlayingArtworkTrackID = nil
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
         }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+        var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.displayTitle,
             MPMediaItemPropertyArtist: track.displayArtist,
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]
+        if nowPlayingArtworkTrackID == track.id, let nowPlayingArtwork {
+            info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
+
+/// Builds `MPMediaItemArtwork` outside `@MainActor` isolation.
+/// `MPNowPlayingInfoCenter` invokes the artwork request handler on an internal background queue;
+/// creating the closure inside a `@MainActor` method lets Swift 6 infer `@MainActor` on the
+/// Obj-C block and trap with `_dispatch_assert_queue_fail` on iOS.
+enum NowPlayingArtworkFactory {
+    static func makeArtwork(from data: Data) -> MPMediaItemArtwork? {
+        #if os(iOS) || os(visionOS)
+        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
+        return MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        #elseif os(macOS)
+        guard let image = NSImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
+        let size = image.size
+        return MPMediaItemArtwork(boundsSize: size) { _ in
+            NSImage(data: data) ?? NSImage(size: size)
+        }
+        #else
+        return nil
+        #endif
     }
 }

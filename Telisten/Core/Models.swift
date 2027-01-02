@@ -191,6 +191,40 @@ struct Track: Identifiable, Codable, Hashable, Sendable {
     var displayArtist: String {
         artist.isEmpty ? "Unknown artist" : artist
     }
+
+    var audioFormatBadge: String? {
+        let ext = (fileName as NSString).pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch ext {
+        case "flac": return "FLAC"
+        case "wav", "wave": return "WAV"
+        case "alac": return "ALAC"
+        case "aiff", "aif": return "AIFF"
+        case "m4a": return "M4A"
+        case "mp3": return "MP3"
+        case "aac": return "AAC"
+        case "opus": return "OPUS"
+        case "ogg": return "OGG"
+        default: break
+        }
+        let mime = mimeType.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch mime {
+        case "audio/flac", "audio/x-flac": return "FLAC"
+        case "audio/wav", "audio/wave", "audio/x-wav", "audio/vnd.wave": return "WAV"
+        case "audio/aiff", "audio/x-aiff": return "AIFF"
+        case "audio/mp4", "audio/x-m4a": return "M4A"
+        case "audio/mpeg", "audio/mp3": return "MP3"
+        case "audio/aac": return "AAC"
+        case "audio/opus": return "OPUS"
+        case "audio/ogg": return "OGG"
+        default: return nil
+        }
+    }
+
+    var isLosslessFormat: Bool {
+        guard let badge = audioFormatBadge else { return false }
+        return ["FLAC", "WAV", "ALAC", "AIFF"].contains(badge)
+    }
 }
 
 struct LyricLine: Identifiable, Codable, Hashable, Sendable {

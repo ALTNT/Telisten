@@ -179,6 +179,54 @@ enum OfflineLyricsTests {
         await delayed.finish(with: timed)
         let streamingResult = try await onlineTask.value
         precondition(streamingResult?.selected.source == "Embedded lyrics", "Late server responses must not overwrite embedded lyrics")
+
+        // Audio format badge & lossless detection.
+        var flacTrack = track
+        flacTrack.fileName = "寄明月.flac"
+        flacTrack.mimeType = "audio/x-flac"
+        precondition(flacTrack.audioFormatBadge == "FLAC" && flacTrack.isLosslessFormat)
+        var mp3Track = track
+        mp3Track.fileName = "song"
+        mp3Track.mimeType = "audio/mpeg"
+        precondition(mp3Track.audioFormatBadge == "MP3" && !mp3Track.isLosslessFormat)
+        var wavTrack = track
+        wavTrack.fileName = "demo.wav"
+        wavTrack.mimeType = "application/octet-stream"
+        precondition(wavTrack.audioFormatBadge == "WAV" && wavTrack.isLosslessFormat)
+
+        // FLAC METADATA_BLOCK_PICTURE extraction prefers Front Cover (type 3) and skips external URIs.
+        func uint32BE(_ value: UInt32) -> Data {
+            Data([UInt8((value >> 24) & 0xff), UInt8((value >> 16) & 0xff), UInt8((value >> 8) & 0xff), UInt8(value & 0xff)])
+        }
+        func pictureBlock(type: UInt32, mime: String, payload: Data, isLast: Bool) -> Data {
+            var body = Data()
+            body.append(uint32BE(type))
+            let mimeBytes = Data(mime.utf8)
+            body.append(uint32BE(UInt32(mimeBytes.count)))
+            body.append(mimeBytes)
+            body.append(uint32BE(0)) // description length
+            body.append(Data(repeating: 0, count: 16)) // dimensions & color info
+            body.append(uint32BE(UInt32(payload.count)))
+            body.append(payload)
+            let len = body.count
+            var header = Data([UInt8((isLast ? 0x80 : 0x00) | 6),
+                               UInt8((len >> 16) & 0xff), UInt8((len >> 8) & 0xff), UInt8(len & 0xff)])
+            header.append(body)
+            return header
+        }
+        let externalURI = pictureBlock(type: 3, mime: "-->", payload: Data("https://example.com/cover.jpg".utf8), isLast: false)
+        let backCover = pictureBlock(type: 4, mime: "image/jpeg", payload: Data([0xFF, 0xD8, 0x01, 0x02]), isLast: false)
+        let frontCoverPayload = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let frontCover = pictureBlock(type: 3, mime: "image/png", payload: frontCoverPayload, isLast: true)
+        var flacFile = Data("fLaC".utf8)
+        flacFile.append(externalURI)
+        flacFile.append(backCover)
+        flacFile.append(frontCover)
+        let flacCoverURL = directory.appending(path: "cover.flac")
+        try flacFile.write(to: flacCoverURL)
+        let extractedCover = await EmbeddedArtworkReader.artwork(from: flacCoverURL)
+        precondition(extractedCover == frontCoverPayload, "FLAC embedded artwork must prefer Front Cover and skip URI references")
+        print("PASS: audio format badges and FLAC embedded artwork extraction")
         print("PASS: cached replay, persisted selection/candidates, shared document, server change, existing cache, attached LRC")
         print("PASS: MP3/M4A/FLAC embedded tags, timestamps, priority, persisted embedded lyrics, plain text, explicit selection, unreadable files")
     }

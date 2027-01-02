@@ -1304,6 +1304,11 @@ final class AppModel: ObservableObject {
         knownTracks[track.id] = track
         resetTrackDetails(ifChangingTo: track)
         player.beginLoading(track)
+        if let artwork = artworkData[track.id] {
+            player.setArtwork(artwork, for: track.id)
+        } else {
+            Task { await loadArtwork(for: track) }
+        }
         persistLibrary()
         schedulePlayback(of: track)
     }
@@ -1380,6 +1385,11 @@ final class AppModel: ObservableObject {
         knownTracks[track.id] = track
         resetTrackDetails(ifChangingTo: track)
         player.beginLoading(track)
+        if let artwork = artworkData[track.id] {
+            player.setArtwork(artwork, for: track.id)
+        } else {
+            Task { await loadArtwork(for: track) }
+        }
         persistLibrary()
         schedulePlayback(of: track)
     }
@@ -1985,29 +1995,53 @@ final class AppModel: ObservableObject {
     }
 
     func loadArtwork(for track: Track) async {
-        guard track.artworkThumbSize != nil || track.artworkPreview != nil,
-              !artworkResolved.contains(track.id),
+        guard !artworkResolved.contains(track.id),
               artworkLoading.insert(track.id).inserted else { return }
         defer {
             artworkLoading.remove(track.id)
             artworkResolved.insert(track.id)
         }
 
-        if let cached = await artworkStore.data(for: track) {
-            artworkData[track.id] = cached
+        if let cached = await artworkStore.data(for: track), !cached.isEmpty {
+            applyArtwork(cached, for: track)
             return
         }
         if let preview = track.artworkPreview, !preview.isEmpty {
-            artworkData[track.id] = preview
+            applyArtwork(preview, for: track)
         }
-        guard track.artworkThumbSize != nil else { return }
+        if let localURL = await cache.localURL(for: track),
+           let embedded = await EmbeddedArtworkReader.artwork(from: localURL),
+           !embedded.isEmpty {
+            applyArtwork(embedded, for: track)
+            await artworkStore.save(embedded, for: track)
+            return
+        }
 
         #if DEBUG
         if isDemo { return }
         #endif
+        let canFetchFromTelegram = track.artworkThumbSize != nil
+            || (track.messageID > 0 && TelegramMapping.chatID(from: track.chatID) != nil)
+        guard canFetchFromTelegram else { return }
         if let data = try? await telegram.artwork(for: track), !data.isEmpty {
-            artworkData[track.id] = data
+            applyArtwork(data, for: track)
             await artworkStore.save(data, for: track)
+        }
+    }
+
+    private func useEmbeddedArtwork(for track: Track, at url: URL) async {
+        guard let embedded = await EmbeddedArtworkReader.artwork(from: url), !embedded.isEmpty else { return }
+        // Prefer full-resolution embedded art over missing or smaller Telegram thumbnails.
+        if let existing = artworkData[track.id], existing.count >= embedded.count { return }
+        applyArtwork(embedded, for: track)
+        artworkResolved.insert(track.id)
+        await artworkStore.save(embedded, for: track)
+    }
+
+    private func applyArtwork(_ data: Data, for track: Track) {
+        artworkData[track.id] = data
+        if player.track?.id == track.id {
+            player.setArtwork(data, for: track.id)
         }
     }
 
@@ -2806,6 +2840,7 @@ final class AppModel: ObservableObject {
             // Persist embedded lyrics for Download All, and replace provisional
             // server lyrics immediately when the currently streaming file finishes.
             await useEmbeddedLyrics(for: track, at: url)
+            await useEmbeddedArtwork(for: track, at: url)
             return url
         } catch {
             PlaybackDiagnostics.log("download_failed track=\(track.id) progress=\(downloads[track.id]?.progress ?? 0) size=\(track.size)", error: error)

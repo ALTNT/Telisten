@@ -114,7 +114,8 @@ struct LibraryView: View {
                     PlayerBar(
                         model: model,
                         showsLyrics: $showsDesktopLyrics,
-                        bottomSafeArea: geometry.safeAreaInsets.bottom
+                        bottomSafeArea: geometry.safeAreaInsets.bottom,
+                        usesWideLayout: wideLayout
                     )
                     #else
                     PlayerBar(
@@ -463,6 +464,41 @@ struct LibraryView: View {
                 }
             }
             #endif
+            #if os(macOS)
+            ToolbarItem(placement: .primaryAction) {
+                HStack(spacing: 4) {
+                    Button {
+                        showProxyPicker = true
+                    } label: {
+                        Image(systemName: connectionStatus == .ready ? "checkmark.shield" : "shield")
+                            .overlay {
+                                if connectionStatus != .ready {
+                                    TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                                        let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
+                                        Circle()
+                                            .trim(from: 0, to: 0.72)
+                                            .stroke(style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                                            .scaleEffect(0.46)
+                                            .rotationEffect(.degrees(phase * 360))
+                                    }
+                                }
+                            }
+                    }
+                    .help(Text(connectionStatus.message))
+                    .accessibilityLabel(Text("Telegram proxy"))
+                    .accessibilityValue(Text(connectionStatus.message))
+                    Menu {
+                        Button("Listen Together", systemImage: "dot.radiowaves.left.and.right") {
+                            model.showListenTogetherSheet = true
+                        }
+                        Button("Settings", systemImage: "gearshape", action: openSettings)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel(Text("More"))
+                }
+            }
+            #else
             ToolbarItem(placement: .primaryAction) {
                 HStack {
                     Button {
@@ -491,6 +527,7 @@ struct LibraryView: View {
                     Button("Settings", systemImage: "gearshape", action: openSettings)
                 }
             }
+            #endif
         }
     }
 
@@ -1179,6 +1216,7 @@ struct LibraryView: View {
 private struct TrackRow: View {
     @ObservedObject var model: AppModel
     let track: Track
+    @State private var isHovered = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1186,18 +1224,22 @@ private struct TrackRow: View {
                 Button {
                     model.play(track)
                 } label: {
-                    HStack(spacing: 10) {
-                        TrackArtwork(model: model, track: track, size: 44)
+                    HStack(spacing: 11) {
+                        TrackArtwork(model: model, track: track, size: 46)
                             .overlay(alignment: .center) {
-                                if isCurrent && model.player.isLoading {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .tint(.white)
-                                } else if isCurrent && model.player.isPlaying {
-                                    Image(systemName: "waveform")
-                                        .font(.callout.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .shadow(radius: 2)
+                                if isCurrent && (model.player.isLoading || model.player.isPlaying) {
+                                    RoundedRectangle(cornerRadius: 46 * 0.22, style: .continuous)
+                                        .fill(.black.opacity(0.42))
+                                    if model.player.isLoading {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: "waveform")
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .shadow(radius: 2)
+                                    }
                                 }
                             }
                             .overlay(alignment: .bottomTrailing) {
@@ -1212,13 +1254,16 @@ private struct TrackRow: View {
                             }
                         VStack(alignment: .leading, spacing: 3) {
                             Text(track.displayTitle)
-                                .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                .font(.subheadline.weight(isCurrent ? .semibold : .medium))
                                 .lineLimit(1)
                                 .foregroundStyle(isCurrent ? Color.telistenAccent : .primary)
-                            Text(metadata)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                AudioFormatPill(track: track)
+                                Text(metadata)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
                         .layoutPriority(1)
                         Spacer(minLength: 2)
@@ -1231,14 +1276,22 @@ private struct TrackRow: View {
                 favoriteButton
                 moreMenu
             }
+            .padding(.horizontal, 6)
             .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(rowHighlight)
+            )
+            #if os(macOS)
+            .onHover { isHovered = $0 }
+            #endif
 
             downloadProgress
 
             Divider()
-                .padding(.leading, 54)
+                .padding(.leading, 62)
         }
-        .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 6))
         .listRowSeparator(.hidden)
         .contextMenu {
             Button("Play", systemImage: "play.fill") { model.play(track) }
@@ -1303,10 +1356,21 @@ private struct TrackRow: View {
         .accessibilityLabel("More actions for \(track.displayTitle)")
     }
 
+    private var rowHighlight: Color {
+        if isCurrent { return Color.telistenAccent.opacity(0.08) }
+        #if os(macOS)
+        if isHovered { return Color.primary.opacity(0.045) }
+        #endif
+        return .clear
+    }
+
     private var metadata: String {
-        track.duration > 0
-            ? "\(track.displayArtist)  •  \(DisplayFormat.duration(track.duration))"
-            : track.displayArtist
+        var parts = [track.displayArtist]
+        if track.duration > 0 { parts.append(DisplayFormat.duration(track.duration)) }
+        #if os(macOS)
+        if track.size > 0 { parts.append(DisplayFormat.fileSize(track.size)) }
+        #endif
+        return parts.joined(separator: "  •  ")
     }
 
     private var isCurrent: Bool { model.player.track?.id == track.id }

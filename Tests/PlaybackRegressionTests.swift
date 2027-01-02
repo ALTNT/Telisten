@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+@preconcurrency import MediaPlayer
 
 @main
 @MainActor
@@ -188,9 +189,22 @@ enum PlaybackRegressionTests {
         try await Task.sleep(for: .milliseconds(100))
         precondition(engine.currentItem === recoveredItem,
                      "A cancelled stream preparation must not replace the recovered local item")
+
+        // MPMediaItemArtwork requestHandler is invoked on MediaPlayer's background queue.
+        let tinyPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!
+        let artwork = NowPlayingArtworkFactory.makeArtwork(from: tinyPNG)
+        precondition(artwork != nil, "Valid PNG data must produce MPMediaItemArtwork")
+        let backgroundRenderSucceeded: Bool = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let rendered = artwork?.image(at: CGSize(width: 64, height: 64))
+                continuation.resume(returning: rendered != nil)
+            }
+        }
+        precondition(backgroundRenderSucceeded, "MPMediaItemArtwork requestHandler must run safely off the main actor")
+
         player.reset()
         print("PASS: retired-item completion race, active-item completion, non-finite duration/seek, oversized duration formatting, paused cache completion, failed stream recovery, waiting/ready/playing/rebuffering states, toggle while waiting, immediate local fallback, unrelated download completion")
-        print("PASS: deleted-file replay, slow FLAC preparation yields the main actor, pause/resume during preparation, cached recovery cancels pending preparation")
+        print("PASS: deleted-file replay, slow FLAC preparation yields the main actor, pause/resume during preparation, cached recovery cancels pending preparation, off-main-actor Now Playing artwork")
     }
 
     static func track(id: Int64, duration: TimeInterval = 1) -> Track {

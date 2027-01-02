@@ -81,7 +81,9 @@ struct NowPlayingView: View {
                 }
             }
             .padding(.top, 4)
-            .background(Color.telistenBackground)
+            .background {
+                ArtworkBackdrop(model: model, track: model.player.track)
+            }
             #if os(macOS)
             .overlay(alignment: .topTrailing) {
                 HStack(spacing: 8) {
@@ -165,10 +167,13 @@ struct NowPlayingView: View {
                     Text(track.displayTitle)
                         .font(.title2.bold())
                         .lineLimit(2)
-                    Text(track.displayArtist)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    HStack(spacing: 6) {
+                        AudioFormatPill(track: track)
+                        Text(track.displayArtist)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -280,10 +285,13 @@ struct NowPlayingView: View {
                     Text(track.displayTitle)
                         .font(.title2.bold())
                         .lineLimit(2)
-                    Text(track.displayArtist)
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        AudioFormatPill(track: track)
+                        Text(track.displayArtist)
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     if let listenTogetherSubtitle {
                         Label(listenTogetherSubtitle, systemImage: "dot.radiowaves.left.and.right")
                             .font(.caption.weight(.medium))
@@ -597,7 +605,9 @@ struct DesktopLyricsView: View {
     var body: some View {
         LyricsPanel(model: model, style: .desktop)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.telistenBackground)
+            .background {
+                ArtworkBackdrop(model: model, track: model.player.track)
+            }
             .navigationTitle(model.player.track?.displayTitle ?? "Lyrics")
             .task(id: model.player.track?.id) {
                 guard let track = model.player.track else { return }

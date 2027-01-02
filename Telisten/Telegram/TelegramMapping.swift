@@ -11,7 +11,8 @@ enum TelegramMapping {
             userID: user.id,
             displayName: displayName.isEmpty ? "Telegram Account" : displayName,
             username: user.usernames?.activeUsernames.first,
-            avatarPhotoID: user.profilePhoto.map { Int64($0.big.id) }
+            avatarPhotoID: user.profilePhoto.map { Int64($0.big.id) },
+            avatarDCID: user.profilePhoto != nil ? 0 : nil
         )
     }
 
@@ -39,6 +40,7 @@ enum TelegramMapping {
             title: chat.title,
             username: username,
             avatarPhotoID: chat.photo.map { Int64($0.small.id) },
+            avatarDCID: chat.photo != nil ? 0 : nil,
             isBroadcast: isBroadcast,
             isPinned: chat.positions.contains(where: \.isPinned),
             isAdmin: chat.permissions.canChangeInfo,
@@ -54,6 +56,8 @@ enum TelegramMapping {
         let title: String
         let artist: String
         let duration: TimeInterval
+        let artworkThumbSize: String?
+        let artworkPreview: Data?
         switch message.content {
         case let .messageAudio(value):
             file = value.audio.audio
@@ -62,6 +66,9 @@ enum TelegramMapping {
             title = value.audio.title
             artist = value.audio.performer
             duration = TimeInterval(value.audio.duration)
+            let thumbnail = value.audio.albumCoverThumbnail ?? value.audio.externalAlbumCovers.first
+            artworkThumbSize = thumbnail.map { "\($0.width)x\($0.height)" }
+            artworkPreview = value.audio.albumCoverMinithumbnail?.data
         case let .messageDocument(value):
             file = value.document.document
             fileName = value.document.fileName
@@ -70,6 +77,8 @@ enum TelegramMapping {
             title = fileName.deletingPathExtension
             artist = ""
             duration = 0
+            artworkThumbSize = value.document.thumbnail.map { "\($0.width)x\($0.height)" }
+            artworkPreview = value.document.minithumbnail?.data
         default:
             return nil
         }
@@ -87,6 +96,8 @@ enum TelegramMapping {
             duration: duration,
             size: file.size > 0 ? file.size : file.expectedSize,
             date: Date(timeIntervalSince1970: TimeInterval(message.date)),
+            artworkThumbSize: artworkThumbSize,
+            artworkPreview: artworkPreview,
             remoteUniqueID: file.remote.uniqueId.isEmpty ? nil : file.remote.uniqueId
         )
     }

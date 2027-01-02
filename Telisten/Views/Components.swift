@@ -63,7 +63,7 @@ struct ArtworkTile: View {
 }
 
 struct TrackArtwork: View {
-    let model: AppModel
+    @ObservedObject var model: AppModel
     let track: Track
     let size: CGFloat
     var fallbackSymbol = "music.note"
@@ -105,7 +105,7 @@ struct TrackArtwork: View {
 }
 
 struct ChatAvatar: View {
-    let model: AppModel
+    @ObservedObject var model: AppModel
     let chat: MusicChat
     let size: CGFloat
     var fallbackSymbol: String? = nil
@@ -153,7 +153,7 @@ struct ChatAvatar: View {
 }
 
 struct AccountAvatar: View {
-    let model: AppModel
+    @ObservedObject var model: AppModel
     let account: TelegramAccount
     let size: CGFloat
 
@@ -217,4 +217,73 @@ private struct CardModifier: ViewModifier {
 
 extension View {
     func telistenCard() -> some View { modifier(CardModifier()) }
+}
+
+struct AudioFormatPill: View {
+    let track: Track
+
+    var body: some View {
+        if let label = track.audioFormatBadge {
+            Text(label)
+                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                .tracking(0.3)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .foregroundStyle(track.isLosslessFormat ? Color.telistenAccent : .secondary)
+                .background(
+                    (track.isLosslessFormat ? Color.telistenAccent : Color.secondary).opacity(0.13),
+                    in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                )
+        }
+    }
+}
+
+struct ArtworkBackdrop: View {
+    @ObservedObject var model: AppModel
+    let track: Track?
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            Color.telistenBackground
+            if let image = platformImage {
+                GeometryReader { geometry in
+                    image
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .blur(radius: 64, opaque: true)
+                        .saturation(1.35)
+                        .scaleEffect(1.18)
+                        .opacity(colorScheme == .dark ? 0.34 : 0.20)
+                        .clipped()
+                }
+                .overlay {
+                    let tint = colorScheme == .dark ? Color.black : Color.white
+                    LinearGradient(
+                        colors: [tint.opacity(0.28), tint.opacity(0.78)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.45), value: track?.id)
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+
+    private var platformImage: Image? {
+        guard let track, let data = model.artworkData[track.id] else { return nil }
+        #if os(iOS) || os(visionOS)
+        guard let image = UIImage(data: data) else { return nil }
+        return Image(uiImage: image)
+        #elseif os(macOS)
+        guard let image = NSImage(data: data) else { return nil }
+        return Image(nsImage: image)
+        #else
+        return nil
+        #endif
+    }
 }

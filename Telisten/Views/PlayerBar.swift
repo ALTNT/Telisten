@@ -10,111 +10,21 @@ struct PlayerBar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            CompactSeekBar(
-                currentTime: model.player.currentTime,
-                duration: model.player.duration,
-                onSeek: model.player.seek
-            )
-            HStack(spacing: 10) {
-                if let track = model.player.track {
-                    Button {
-                        model.showNowPlaying = true
-                    } label: {
-                        HStack(spacing: 10) {
-                            TrackArtwork(model: model, track: track, size: 40)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(track.displayTitle)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                Text(track.displayArtist)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Show Now Playing: \(track.displayTitle) by \(track.displayArtist)")
-                    .frame(maxWidth: usesWideLayout ? 240 : .infinity, alignment: .leading)
-                }
+            if !usesWideLayout {
+                CompactSeekBar(
+                    currentTime: model.player.currentTime,
+                    duration: model.player.duration,
+                    onSeek: model.player.seek
+                )
+            } else {
+                Divider()
+            }
+            Group {
                 if usesWideLayout {
-                    Group {
-                        if let lyricPreview {
-                            Button { model.showNowPlaying = true } label: {
-                                VStack(spacing: 3) {
-                                    Text(lyricPreview[0]).font(.callout.weight(.semibold))
-                                    Text(lyricPreview[1]).font(.footnote).foregroundStyle(.secondary)
-                                }
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                                .contentShape(Rectangle())
-                            }
-                            .accessibilityLabel("Show lyrics")
-                        } else {
-                            Spacer(minLength: 0)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
+                    wideBarContent
+                } else {
+                    compactBarContent
                 }
-                HStack(spacing: 13) {
-                    #if os(macOS)
-                    Button {
-                        model.player.toggleMute()
-                    } label: {
-                        Image(systemName: model.player.volumeSymbolName)
-                            .frame(width: 28, height: 28)
-                    }
-                    .foregroundStyle(model.player.isMuted ? Color.telistenAccent : Color.secondary)
-                    .accessibilityLabel(localizedUI(model.player.isMuted ? "Unmute" : "Mute"))
-                    Slider(
-                        value: Binding(
-                            get: { Double(model.player.volume) },
-                            set: { model.player.volume = Float($0) }
-                        ),
-                        in: 0...1
-                    )
-                    .frame(width: 112)
-                    .accessibilityLabel("Volume")
-                    .accessibilityValue("\(Int(model.player.volume * 100))%")
-                    Button(showsLyrics ? "Hide Lyrics" : "Lyrics", systemImage: "quote.bubble") {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showsLyrics.toggle()
-                        }
-                    }
-                    .labelStyle(.titleAndIcon)
-                    .foregroundStyle(showsLyrics ? Color.telistenAccent : Color.secondary)
-                    .accessibilityValue(showsLyrics ? "Shown" : "Hidden")
-                    .keyboardShortcut("l", modifiers: .command)
-                    #endif
-                    #if os(macOS) || os(visionOS)
-                    OpenLyricsWindowButton()
-                        .labelStyle(.iconOnly)
-                    #endif
-                    Button("Previous", systemImage: "backward.fill") { model.previous() }
-                        .labelStyle(.iconOnly)
-                    if model.player.isLoading {
-                        ProgressView()
-                            .controlSize(.small)
-                            .frame(width: 28, height: 28)
-                            .accessibilityLabel("Loading \(model.player.track?.displayTitle ?? "track")")
-                    } else {
-                        Button(model.player.isPlaying ? "Pause" : "Play", systemImage: model.player.isPlaying ? "pause.circle.fill" : "play.circle.fill") {
-                            model.player.toggle()
-                        }
-                        .labelStyle(.iconOnly)
-                        .font(.system(size: 28))
-                    }
-                    Button("Next", systemImage: "forward.fill") { model.next() }
-                        .labelStyle(.iconOnly)
-                    Button(model.playbackMode.title, systemImage: model.playbackMode.symbolName) {
-                        model.cyclePlaybackMode()
-                    }
-                        .labelStyle(.iconOnly)
-                        .accessibilityValue(model.playbackMode.title)
-                        .accessibilityHint("Switches to \(model.playbackMode.next.title.lowercased())")
-                }
-                .font(.callout)
             }
             #if os(visionOS)
             .buttonStyle(.borderless)
@@ -122,8 +32,8 @@ struct PlayerBar: View {
             #else
             .buttonStyle(.plain)
             #endif
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.horizontal, usesWideLayout ? 16 : 12)
+            .padding(.vertical, usesWideLayout ? 9 : 7)
         }
         .overlay(alignment: .bottom) {
             if let lyricPreview, bottomSafeArea > 0, !usesWideLayout {
@@ -160,6 +70,213 @@ struct PlayerBar: View {
         }
     }
 
+    private var wideBarContent: some View {
+        HStack(spacing: 16) {
+            HStack(spacing: 10) {
+                if let track = model.player.track {
+                    Button {
+                        model.showNowPlaying = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            TrackArtwork(model: model, track: track, size: 44)
+                                .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(track.displayTitle)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    AudioFormatPill(track: track)
+                                    Text(track.displayArtist)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Show Now Playing: \(track.displayTitle) by \(track.displayArtist)")
+                    Button {
+                        model.toggleFavorite(track)
+                    } label: {
+                        Image(systemName: model.isFavorite(track) ? "heart.fill" : "heart")
+                            .font(.callout)
+                            .foregroundStyle(model.isFavorite(track) ? Color.telistenAccent : .secondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(localizedUI(model.isFavorite(track) ? "Unfavorite" : "Favorite"))
+                }
+            }
+            .frame(minWidth: 180, maxWidth: 260, alignment: .leading)
+
+            VStack(spacing: 5) {
+                HStack(spacing: 18) {
+                    Button(model.playbackMode.title, systemImage: model.playbackMode.symbolName) {
+                        model.cyclePlaybackMode()
+                    }
+                    .labelStyle(.iconOnly)
+                    .foregroundStyle(.secondary)
+                    .accessibilityValue(model.playbackMode.title)
+                    .accessibilityHint("Switches to \(model.playbackMode.next.title.lowercased())")
+
+                    Button("Previous", systemImage: "backward.fill") { model.previous() }
+                        .labelStyle(.iconOnly)
+
+                    playPauseButton(size: 30)
+
+                    Button("Next", systemImage: "forward.fill") { model.next() }
+                        .labelStyle(.iconOnly)
+
+                    if let lyricPreview {
+                        Button { model.showNowPlaying = true } label: {
+                            Text(lyricPreview[0])
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .frame(maxWidth: 140, alignment: .leading)
+                        }
+                        .accessibilityLabel("Show lyrics")
+                    }
+                }
+                .font(.callout)
+
+                HStack(spacing: 8) {
+                    Text(DisplayFormat.duration(model.player.currentTime))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 34, alignment: .trailing)
+                    CompactSeekBar(
+                        currentTime: model.player.currentTime,
+                        duration: model.player.duration,
+                        onSeek: model.player.seek,
+                        barHeight: 4
+                    )
+                    Text(DisplayFormat.duration(model.player.duration))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 34, alignment: .leading)
+                }
+            }
+            .frame(maxWidth: 460)
+            .frame(maxWidth: .infinity)
+
+            HStack(spacing: 11) {
+                #if os(macOS)
+                Button(showsLyrics ? "Hide Lyrics" : "Lyrics", systemImage: "quote.bubble") {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showsLyrics.toggle()
+                    }
+                }
+                .labelStyle(.iconOnly)
+                .foregroundStyle(showsLyrics ? Color.telistenAccent : .secondary)
+                .help(localizedUI(showsLyrics ? "Hide Lyrics" : "Lyrics"))
+                .accessibilityValue(showsLyrics ? "Shown" : "Hidden")
+                .keyboardShortcut("l", modifiers: .command)
+                #elseif os(iOS)
+                Button("Lyrics", systemImage: "quote.bubble") {
+                    model.showNowPlaying = true
+                }
+                .labelStyle(.iconOnly)
+                .foregroundStyle(.secondary)
+                #endif
+                #if os(macOS) || os(visionOS)
+                OpenLyricsWindowButton()
+                    .labelStyle(.iconOnly)
+                    .foregroundStyle(.secondary)
+                #endif
+                #if os(macOS)
+                Button {
+                    model.player.toggleMute()
+                } label: {
+                    Image(systemName: model.player.volumeSymbolName)
+                        .frame(width: 24, height: 24)
+                }
+                .foregroundStyle(model.player.isMuted ? Color.telistenAccent : Color.secondary)
+                .accessibilityLabel(localizedUI(model.player.isMuted ? "Unmute" : "Mute"))
+                Slider(
+                    value: Binding(
+                        get: { Double(model.player.volume) },
+                        set: { model.player.volume = Float($0) }
+                    ),
+                    in: 0...1
+                )
+                .frame(width: 96)
+                .accessibilityLabel("Volume")
+                .accessibilityValue("\(Int(model.player.volume * 100))%")
+                #endif
+            }
+            .font(.callout)
+            #if os(macOS)
+            .frame(minWidth: 160, maxWidth: 240, alignment: .trailing)
+            #else
+            .frame(minWidth: 44, maxWidth: 120, alignment: .trailing)
+            #endif
+        }
+    }
+
+    private var compactBarContent: some View {
+        HStack(spacing: 10) {
+            if let track = model.player.track {
+                Button {
+                    model.showNowPlaying = true
+                } label: {
+                    HStack(spacing: 10) {
+                        TrackArtwork(model: model, track: track, size: 42)
+                            .shadow(color: .black.opacity(0.1), radius: 3, y: 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.displayTitle)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            HStack(spacing: 5) {
+                                AudioFormatPill(track: track)
+                                Text(track.displayArtist)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Show Now Playing: \(track.displayTitle) by \(track.displayArtist)")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: 13) {
+                Button("Previous", systemImage: "backward.fill") { model.previous() }
+                    .labelStyle(.iconOnly)
+                playPauseButton(size: 28)
+                Button("Next", systemImage: "forward.fill") { model.next() }
+                    .labelStyle(.iconOnly)
+                Button(model.playbackMode.title, systemImage: model.playbackMode.symbolName) {
+                    model.cyclePlaybackMode()
+                }
+                .labelStyle(.iconOnly)
+                .accessibilityValue(model.playbackMode.title)
+                .accessibilityHint("Switches to \(model.playbackMode.next.title.lowercased())")
+            }
+            .font(.callout)
+        }
+    }
+
+    @ViewBuilder
+    private func playPauseButton(size: CGFloat) -> some View {
+        if model.player.isLoading {
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: size, height: size)
+                .accessibilityLabel("Loading \(model.player.track?.displayTitle ?? "track")")
+        } else {
+            Button(model.player.isPlaying ? "Pause" : "Play", systemImage: model.player.isPlaying ? "pause.circle.fill" : "play.circle.fill") {
+                model.player.toggle()
+            }
+            .labelStyle(.iconOnly)
+            .font(.system(size: size))
+        }
+    }
+
     private var lyricPreview: [String]? {
         guard let track = model.player.track,
               case let .loaded(lyrics) = model.lyricsState,
@@ -193,24 +310,27 @@ private struct CompactSeekBar: View {
     let currentTime: TimeInterval
     let duration: TimeInterval
     let onSeek: (TimeInterval) -> Void
+    var barHeight: CGFloat = 3
 
     @State private var scrubFraction: CGFloat?
+    @State private var isHovered = false
 
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
             let fraction = scrubFraction ?? playbackFraction
+            let showThumb = scrubFraction != nil || isHovered
 
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.secondary.opacity(0.22))
-                    .frame(height: 3)
+                    .frame(height: barHeight)
 
                 Capsule()
                     .fill(Color.telistenAccent)
-                    .frame(width: width * fraction, height: 3)
+                    .frame(width: width * fraction, height: barHeight)
 
-                if scrubFraction != nil {
+                if showThumb, canSeek {
                     Circle()
                         .fill(Color.telistenAccent)
                         .frame(width: 10, height: 10)
@@ -220,6 +340,9 @@ private struct CompactSeekBar: View {
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle().inset(by: -6))
+            #if os(macOS)
+            .onHover { isHovered = $0 }
+            #endif
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
@@ -237,7 +360,7 @@ private struct CompactSeekBar: View {
                     }
             )
         }
-        .frame(height: 3)
+        .frame(height: barHeight)
         .accessibilityElement()
         .accessibilityLabel("Playback position")
         .accessibilityValue("\(DisplayFormat.duration(currentTime)) of \(DisplayFormat.duration(duration))")
