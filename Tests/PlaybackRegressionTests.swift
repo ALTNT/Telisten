@@ -193,11 +193,13 @@ enum PlaybackRegressionTests {
         // MPMediaItemArtwork requestHandler is invoked on MediaPlayer's background queue.
         let tinyPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!
         let artwork = NowPlayingArtworkFactory.makeArtwork(from: tinyPNG)
-        precondition(artwork != nil, "Valid PNG data must produce MPMediaItemArtwork")
+        let placeholder = NowPlayingArtworkFactory.makePlaceholderArtwork()
+        precondition(artwork != nil && placeholder != nil, "Valid PNG and placeholder must produce MPMediaItemArtwork")
         let backgroundRenderSucceeded: Bool = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 let rendered = artwork?.image(at: CGSize(width: 64, height: 64))
-                continuation.resume(returning: rendered != nil)
+                let fallbackRendered = placeholder?.image(at: CGSize(width: 64, height: 64))
+                continuation.resume(returning: rendered != nil && fallbackRendered != nil)
             }
         }
         precondition(backgroundRenderSucceeded, "MPMediaItemArtwork requestHandler must run safely off the main actor")

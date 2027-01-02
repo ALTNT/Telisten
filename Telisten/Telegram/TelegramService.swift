@@ -2682,7 +2682,7 @@ actor TelegramService {
     func artwork(for track: Track) async throws -> Data? {
         guard let chatID = TelegramMapping.chatID(from: track.chatID) else { return nil }
         let client = try await requireReadyClient()
-        guard let message = try? await client.getMessage(chatId: chatID, messageId: track.messageID) else { return nil }
+        let message = try await client.getMessage(chatId: chatID, messageId: track.messageID)
         let thumbnail: Thumbnail?
         switch message.content {
         case let .messageAudio(value):
@@ -2693,7 +2693,7 @@ actor TelegramService {
             thumbnail = nil
         }
         guard let fileID = thumbnail?.file.id else { return nil }
-        return try? await downloadFile(fileID: fileID, offset: 0, limit: 0)
+        return try await downloadFile(fileID: fileID, offset: 0, limit: 0)
     }
 
     func avatar(for chat: MusicChat) async throws -> Data? {

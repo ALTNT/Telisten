@@ -1295,6 +1295,7 @@ final class AppModel: ObservableObject {
                 currentQueueIndex = list.firstIndex(where: { $0.id == track.id })
                 persistLibrary()
             }
+            syncPlayerArtwork(for: track)
             if !player.isPlaying && !player.isLoading { player.play() }
             return
         }
@@ -1304,11 +1305,7 @@ final class AppModel: ObservableObject {
         knownTracks[track.id] = track
         resetTrackDetails(ifChangingTo: track)
         player.beginLoading(track)
-        if let artwork = artworkData[track.id] {
-            player.setArtwork(artwork, for: track.id)
-        } else {
-            Task { await loadArtwork(for: track) }
-        }
+        syncPlayerArtwork(for: track)
         persistLibrary()
         schedulePlayback(of: track)
     }
@@ -1385,11 +1382,7 @@ final class AppModel: ObservableObject {
         knownTracks[track.id] = track
         resetTrackDetails(ifChangingTo: track)
         player.beginLoading(track)
-        if let artwork = artworkData[track.id] {
-            player.setArtwork(artwork, for: track.id)
-        } else {
-            Task { await loadArtwork(for: track) }
-        }
+        syncPlayerArtwork(for: track)
         persistLibrary()
         schedulePlayback(of: track)
     }
@@ -1997,13 +1990,17 @@ final class AppModel: ObservableObject {
     func loadArtwork(for track: Track) async {
         guard !artworkResolved.contains(track.id),
               artworkLoading.insert(track.id).inserted else { return }
+        var resolved = false
         defer {
             artworkLoading.remove(track.id)
-            artworkResolved.insert(track.id)
+            if resolved {
+                artworkResolved.insert(track.id)
+            }
         }
 
         if let cached = await artworkStore.data(for: track), !cached.isEmpty {
             applyArtwork(cached, for: track)
+            resolved = true
             return
         }
         if let preview = track.artworkPreview, !preview.isEmpty {
@@ -2014,18 +2011,42 @@ final class AppModel: ObservableObject {
            !embedded.isEmpty {
             applyArtwork(embedded, for: track)
             await artworkStore.save(embedded, for: track)
+            resolved = true
             return
         }
 
         #if DEBUG
-        if isDemo { return }
+        if isDemo {
+            resolved = true
+            return
+        }
         #endif
         let canFetchFromTelegram = track.artworkThumbSize != nil
             || (track.messageID > 0 && TelegramMapping.chatID(from: track.chatID) != nil)
-        guard canFetchFromTelegram else { return }
-        if let data = try? await telegram.artwork(for: track), !data.isEmpty {
-            applyArtwork(data, for: track)
-            await artworkStore.save(data, for: track)
+        guard canFetchFromTelegram else {
+            resolved = true
+            return
+        }
+        guard phase == .ready else { return }
+        do {
+            if let data = try await telegram.artwork(for: track), !data.isEmpty {
+                applyArtwork(data, for: track)
+                await artworkStore.save(data, for: track)
+            }
+            resolved = true
+        } catch {
+            // Keep unresolved on transient network/TDLib errors so artwork can be retried.
+        }
+    }
+
+    private func syncPlayerArtwork(for track: Track) {
+        if let artwork = artworkData[track.id], !artwork.isEmpty {
+            player.setArtwork(artwork, for: track.id)
+        } else {
+            player.setArtwork(nil, for: track.id)
+            Task { [weak self] in
+                await self?.loadArtwork(for: track)
+            }
         }
     }
 
@@ -2577,6 +2598,7 @@ final class AppModel: ObservableObject {
         knownTracks[track.id] = track
         resetTrackDetails(ifChangingTo: track)
         player.beginLoading(track)
+        syncPlayerArtwork(for: track)
         persistLibrary()
         return track
     }
@@ -2710,6 +2732,7 @@ final class AppModel: ObservableObject {
         if player.isPlaying { return track }
         PlaybackDiagnostics.log("playback_cached_fallback_unavailable track=\(track.id) error=\(error.rawValue)")
         player.beginLoading(track)
+        syncPlayerArtwork(for: track)
         player.pause()
         errorMessage = UserFacingError.message(for: URLError(error))
         return nil
@@ -2722,7 +2745,10 @@ final class AppModel: ObservableObject {
         knownTracks[track.id] = track
         persistLibrary()
         player.load(track, from: url, autoplay: player.isPlaybackRequested)
-        Task { [weak self] in await self?.prefetchNextPlaylistTrack(after: track) }
+        Task { [weak self] in
+            await self?.useEmbeddedArtwork(for: track, at: url)
+            await self?.prefetchNextPlaylistTrack(after: track)
+        }
     }
 
     private func cacheDuringPlayback(_ track: Track, fallbackError: String? = nil, reportsPlaybackFailure: Bool = true) {
@@ -3207,6 +3233,9 @@ final class AppModel: ObservableObject {
             applyMusicChatIndex()
             await refreshPlaylists()
             phase = .ready
+            if let track = player.track {
+                syncPlayerArtwork(for: track)
+            }
             beginMusicChatIndexing()
             scheduleImportedPlaylistSync()
             errorMessage = nil
@@ -4276,6 +4305,7 @@ final class AppModel: ObservableObject {
                 currentQueueIndex = queue.firstIndex(where: { $0.id == lastTrack.id })
                 knownTracks[lastTrack.id] = lastTrack
                 player.restore(lastTrack)
+                syncPlayerArtwork(for: lastTrack)
             } else {
                 player.restore(nil)
             }
